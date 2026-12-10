@@ -76,6 +76,22 @@ class SyncTest(ServiceCase):
         self.assertEqual(await self.service.sync(), [])
         self.messenger.send_text.assert_not_awaited()
 
+    async def test_failed_keycap_does_not_stop_the_sync(self):
+        self.linear.open_questions.return_value = [issue(), issue("BUS-66")]
+        self.messenger.react.side_effect = [RuntimeError("rate limited"), None, None, None]
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertEqual(await self.service.sync(), ["BUS-65", "BUS-66"])
+        self.assertEqual(self.messenger.react.await_count, 4)
+
+    async def test_typed_answer_then_sync_sends_no_picker(self):
+        self.linear.get_issue.return_value = issue()
+        self.assertTrue(await self.service.handle_text(ROOM, "$typed", OWNER, "BUS-65 answer 1"))
+        self.messenger.reset_mock()
+        self.linear.open_questions.return_value = [issue()]
+        self.assertEqual(await self.service.sync(), [])
+        self.messenger.send_text.assert_not_awaited()
+        self.assertIsNotNone(QuestionStore(self.store_path).get("uuid-BUS-65")["answer"])
+
     async def test_sync_retries_after_a_failed_send(self):
         self.linear.open_questions.return_value = [issue()]
         self.messenger.send_text.return_value = None
@@ -198,13 +214,19 @@ class ReactionTest(ServiceCase):
         self.linear.get_issue.side_effect = None
         self.assertTrue(await self.service.handle_reaction(ROOM, "$question", fmt.KEYCAPS[0], OWNER))
 
-    async def test_existing_owner_comment_blocks_the_post(self):
+    async def test_existing_owner_answer_comment_blocks_the_post(self):
         await self.send_one()
-        self.linear.comments.return_value = [Comment(user_id=OWNER_ID, body="Go with 1.")]
+        self.linear.comments.return_value = [Comment(user_id=OWNER_ID, body="Owner answer: 1. Start")]
         self.assertFalse(await self.service.handle_reaction(ROOM, "$question", fmt.KEYCAPS[1], OWNER))
         self.linear.post_comment.assert_not_awaited()
-        self.assertIn("answer from you on Linear already", self.said())
+        self.assertIn("has an owner answer on Linear already", self.said())
         self.assertEqual(QuestionStore(self.store_path).get("uuid-BUS-65")["answer"]["via"], "linear")
+
+    async def test_owner_question_comment_does_not_block_a_tap(self):
+        await self.send_one()
+        self.linear.comments.return_value = [Comment(user_id=OWNER_ID, body="What does option 2 cost?")]
+        self.assertTrue(await self.service.handle_reaction(ROOM, "$question", fmt.KEYCAPS[1], OWNER))
+        self.linear.post_comment.assert_awaited_once()
 
     async def test_existing_answer_comment_by_another_user_blocks_the_post(self):
         await self.send_one()

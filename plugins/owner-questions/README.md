@@ -33,15 +33,17 @@ Hermes posts an answer only when all of these are true:
 - The question has no answer yet. A second tap does nothing.
 - The Linear issue is open and has the label `owner-question`. For a closed
   issue, or for an issue without the label, Hermes posts nothing and tells
-  the owner in the thread. A question that is opened again can be answered
-  again.
-- The issue has no comment from the owner's Linear user and no comment that
-  starts with `Owner answer:`. Hermes reads the comments before each post,
-  also after a post that failed or timed out. Thus a retry never posts a
-  second answer.
+  the owner in the thread. See "Reopened questions".
+- The issue has no comment that starts with `Owner answer:`. Hermes reads
+  the comments before each post, also after a post that failed or timed out.
+  Thus a retry never posts a second answer. Other comments do not count. For
+  example, an owner comment "What does option 2 cost?" does not stop a tap.
 - The Linear key writes as the owner (see "Settings").
 
 Hermes ignores all other reactions.
+
+Hermes handles a tap in a background task, so the Linear calls do not stop
+the Matrix sync.
 
 ## Typed replies
 
@@ -60,6 +62,20 @@ options. Each form needs the word "answer" or only a number. Thus a message
 such as `BUS-65: can you summarise it?` goes to the agent. The agent does not
 see a typed answer. When Linear fails, Hermes tells the owner and the agent
 does not see the text. Other messages go to the agent as before.
+
+## Reopened questions
+
+When a closed question is opened again, the sync marks it as open in the
+state file. Then:
+
+- A question with no answer can be answered with a tap or a typed answer, as
+  before.
+- A question with an answer gets no new picker, and Hermes posts no second
+  `Owner answer:` comment. A tap does nothing. A typed answer gets the reply
+  that the question has an answer. To change the answer, comment in Linear.
+
+A typed answer before the sync also counts: the sync sends no picker for a
+question that has an answer.
 
 ## When a sync runs
 
@@ -114,6 +130,8 @@ paperclip-linear plugin takes only such a comment as the answer. Thus the
 plugin fails closed: it reads `viewer { id }` with the key, and it sends and
 posts nothing when that id is not `OWNER_QUESTIONS_LINEAR_OWNER_ID`. When
 Linear cannot be read, Hermes tries the check again at the next sync or tap.
+Hermes keeps the result of a check until the pod restarts. A wrong user stays
+wrong until then, so after a key rotation, restart the pod.
 On 2026-12-09 the Hermes Linear key was the owner's user.
 
 When the owner user, the room, the owner id or the Linear key is missing, the

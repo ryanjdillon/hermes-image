@@ -94,7 +94,7 @@ class OwnerQuestions:
             if not await self.ensure_writer():
                 return sent
             for issue in await self.linear.open_questions():
-                self.store.set_closed(issue.id, False)  # a reopened question is open again
+                await self.store.set_closed(issue.id, False)  # a reopened question is open again
                 if self.store.is_sent(issue.id):
                     continue
                 question = fmt.parse(issue.description)
@@ -105,10 +105,14 @@ class OwnerQuestions:
                 if not event_id:
                     logger.warning("owner-questions: Matrix send failed for %s", issue.identifier)
                     continue
-                self.store.record_sent(
+                await self.store.record_sent(
                     issue.id, issue.identifier, self.room_id, event_id, list(question.options))
                 for key in fmt.KEYCAPS[: len(question.options)]:
-                    await self.messenger.react(self.room_id, event_id, key)
+                    try:
+                        await self.messenger.react(self.room_id, event_id, key)
+                    except Exception as exc:  # one failed keycap does not stop the sync
+                        logger.warning("owner-questions: keycap %s on %s failed: %s",
+                                       key, issue.identifier, exc)
                 sent.append(issue.identifier)
         return sent
 
@@ -200,9 +204,12 @@ class OwnerQuestions:
 
     # Shared -----------------------------------------------------------------
 
-    def _has_answer(self, comments) -> Optional[str]:
+    @staticmethod
+    def _has_answer(comments) -> Optional[str]:
+        """Only an ``Owner answer:`` comment counts. Another comment by the
+        owner, for example a question about an option, does not block a tap."""
         for comment in comments:
-            if comment.user_id == self.linear_owner_id or comment.body.startswith(ANSWER_PREFIX):
+            if comment.body.lstrip().startswith(ANSWER_PREFIX):
                 return comment.body
         return None
 
@@ -230,7 +237,7 @@ class OwnerQuestions:
                                     thread_id, reply_to)
                     return False
                 if not issue.is_open:
-                    self.store.set_closed(issue_id, True)
+                    await self.store.set_closed(issue_id, True)
                     await self._say(room_id, f"{identifier} is closed. I did not post an answer.",
                                     thread_id, reply_to)
                     return False
@@ -243,9 +250,9 @@ class OwnerQuestions:
                 # answer can be on Linear already.
                 existing = self._has_answer(await self.linear.comments(issue.id))
                 if existing is not None:
-                    self.store.record_answer(issue_id, identifier, existing, "linear")
+                    await self.store.record_answer(issue_id, identifier, existing, "linear")
                     await self._say(
-                        room_id, f"{identifier} has an answer from you on Linear already. I did not post again.",
+                        room_id, f"{identifier} has an owner answer on Linear already. I did not post again.",
                         thread_id, reply_to)
                     return False
                 await self.linear.post_comment(issue.id, answer)
@@ -253,7 +260,7 @@ class OwnerQuestions:
                 logger.warning("owner-questions: %s: %s", identifier, exc)
                 await self._say(room_id, f"Linear failed for {identifier}. Try again later.", thread_id, reply_to)
                 return False
-            self.store.record_answer(issue_id, identifier, answer, via)
+            await self.store.record_answer(issue_id, identifier, answer, via)
             await self._say(room_id, f"Posted on {identifier}: {answer}", thread_id, reply_to)
             return True
 

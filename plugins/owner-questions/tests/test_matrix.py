@@ -49,7 +49,8 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
         self.wire()
         self.assertIsNotNone(matrix.service())
         self.assertEqual(self.client.add_event_handler.call_args.args[0], "m.reaction")
-        self.assertTrue(self.client.add_event_handler.call_args.kwargs["wait_sync"])
+        # The Linear calls of an answer must not stop the Matrix sync loop.
+        self.assertFalse(self.client.add_event_handler.call_args.kwargs["wait_sync"])
         self.assertEqual(matrix.service().room_id, ROOM)
         self.assertEqual(matrix.service().owner, OWNER)
 
