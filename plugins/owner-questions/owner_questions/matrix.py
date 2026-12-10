@@ -2,7 +2,8 @@
 
 Hermes calls ``wire(client, adapter)`` when the Matrix adapter connects. It
 adds a reaction handler next to the built-in one and starts a task that runs
-a sync when the cron script asks for one.
+a sync when the cron script asks for one. An error here never stops the
+Matrix connect: the plugin logs it and stays off.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ STATE_DIR_NAME = "owner-questions"
 REQUEST_FILE = "sync-request"
 POLL_SECONDS = 30
 FIRST_SYNC_DELAY = 60
+OWNER_ID_ENV = "OWNER_QUESTIONS_LINEAR_OWNER_ID"
 
 
 class AdapterMessenger:
@@ -50,12 +52,31 @@ def service() -> Optional[OwnerQuestions]:
     return _service
 
 
+def _reset() -> None:
+    """Forget the service (tests)."""
+    global _service, _messenger, _watcher, _state_dir
+    if _watcher is not None and not _watcher.done():
+        _watcher.cancel()
+    _service = _messenger = _watcher = _state_dir = None
+
+
 def _hermes_home() -> Path:
     from hermes_constants import get_hermes_home
     return Path(get_hermes_home())
 
 
+def _reaction_event_type() -> Any:
+    from mautrix.types import EventType
+    return EventType.REACTION
+
+
 def _linear_authorization() -> str:
+    """The key from OWNER_QUESTIONS_LINEAR_KEY, else from the Linear MCP header.
+
+    The Hermes config loader expands ``${NAME}`` references. In the cluster the
+    seed writes the value itself into config.yaml. linear.authorization_header
+    handles both.
+    """
     value = os.environ.get("OWNER_QUESTIONS_LINEAR_KEY", "").strip()
     if value:
         return value
@@ -94,78 +115,110 @@ def reaction_fields(event: Any) -> tuple[str, str, str, str]:
             str(reacts_to or ""), str(key or ""))
 
 
-async def _watch(state_dir: Path) -> None:
-    """Run a sync at start, and then each time the cron script writes a request file."""
+async def _watch(svc: OwnerQuestions, state_dir: Path, first_delay: float = FIRST_SYNC_DELAY,
+                 poll: float = POLL_SECONDS, rounds: Optional[int] = None) -> None:
+    """Check the Linear writer now, run a sync after ``first_delay``, and then
+    each time the cron script writes the request file."""
     request = state_dir / REQUEST_FILE
-    await asyncio.sleep(FIRST_SYNC_DELAY)
+    try:
+        await svc.ensure_writer()
+    except Exception as exc:
+        logger.warning("owner-questions: writer check failed: %s", exc)
+    await asyncio.sleep(first_delay)
     first = True
-    while True:
-        if first or request.exists():
-            request.unlink(missing_ok=True)
-            first = False
-            try:
-                sent = await _service.sync()
+    done = 0
+    while rounds is None or done < rounds:
+        try:
+            if first or request.exists():
+                first = False
+                request.unlink(missing_ok=True)
+                sent = await svc.sync()
                 if sent:
                     logger.info("owner-questions: sent %s", ", ".join(sent))
-            except Exception as exc:
-                logger.warning("owner-questions: sync failed: %s", exc)
-        await asyncio.sleep(POLL_SECONDS)
+        except Exception as exc:
+            logger.warning("owner-questions: sync failed: %s", exc)
+        done += 1
+        await asyncio.sleep(poll)
 
 
 def wire(client: Any, adapter: Any) -> None:
-    """The platform handler factory for Matrix."""
-    global _service, _messenger, _watcher, _state_dir
-    from mautrix.types import EventType
+    """The platform handler factory for Matrix. It never raises."""
+    try:
+        _wire(client, adapter)
+    except Exception as exc:
+        logger.error("owner-questions: not started: %s", exc, exc_info=True)
 
+
+def _wire(client: Any, adapter: Any) -> None:
+    global _service, _messenger, _watcher, _state_dir
     owner = _owner_matrix_user(adapter)
     room_id = _room_id(adapter)
+    owner_id = os.environ.get(OWNER_ID_ENV, "").strip()
     authorization = _linear_authorization()
-    if not (owner and room_id and authorization):
+    if not (owner and room_id and owner_id and authorization):
         logger.error(
-            "owner-questions: not started; owner user set=%s, room set=%s, Linear key set=%s",
-            bool(owner), bool(room_id), bool(authorization))
+            "owner-questions: not started; owner user set=%s, room set=%s, %s set=%s, Linear key set=%s",
+            bool(owner), bool(room_id), OWNER_ID_ENV, bool(owner_id), bool(authorization))
         return
     if _service is None:
-        _state_dir = _hermes_home() / STATE_DIR_NAME
-        _messenger = AdapterMessenger(adapter)
+        state_dir = _hermes_home() / STATE_DIR_NAME
+        team = os.environ.get("OWNER_QUESTIONS_TEAM", "BUS")
+        label = os.environ.get("OWNER_QUESTIONS_LABEL", "owner-question")
+        messenger = AdapterMessenger(adapter)
         _service = OwnerQuestions(
-            linear=LinearClient(
-                authorization,
-                team_key=os.environ.get("OWNER_QUESTIONS_TEAM", "BUS"),
-                label=os.environ.get("OWNER_QUESTIONS_LABEL", "owner-question")),
-            store=QuestionStore(_state_dir / "state.json"),
-            messenger=_messenger,
-            owner_matrix_user=owner,
-            room_id=room_id,
-            label=os.environ.get("OWNER_QUESTIONS_LABEL", "owner-question"),
-            team_key=os.environ.get("OWNER_QUESTIONS_TEAM", "BUS"),
-            linear_owner_id=os.environ.get("OWNER_QUESTIONS_LINEAR_OWNER_ID", "").strip(),
-        )
+            linear=LinearClient(authorization, team_key=team, label=label),
+            store=QuestionStore(state_dir / "state.json"),
+            messenger=messenger, owner_matrix_user=owner, room_id=room_id,
+            linear_owner_id=owner_id, label=label, team_key=team)
+        _messenger, _state_dir = messenger, state_dir
     else:
         _messenger.adapter = adapter  # a reconnect builds a new adapter client
+    svc = _service
 
     async def on_reaction(event: Any) -> None:
-        room, sender, reacts_to, key = reaction_fields(event)
         try:
-            await _service.handle_reaction(room, reacts_to, key, sender)
+            room, sender, reacts_to, key = reaction_fields(event)
+            await svc.handle_reaction(room, reacts_to, key, sender)
         except Exception as exc:
             logger.warning("owner-questions: reaction failed: %s", exc)
 
-    client.add_event_handler(EventType.REACTION, on_reaction, wait_sync=True)
+    client.add_event_handler(_reaction_event_type(), on_reaction, wait_sync=True)
     if _watcher is None or _watcher.done():
-        _watcher = asyncio.get_running_loop().create_task(_watch(_state_dir))
+        _watcher = asyncio.get_running_loop().create_task(_watch(svc, _state_dir))
     logger.info("owner-questions: wired; state %s", _state_dir / "state.json")
 
 
 async def pre_gateway_dispatch(event: Any = None, **_: Any) -> Optional[dict]:
-    """Take a typed answer (``BUS-41 2``) from the owner before the agent sees it."""
-    if _service is None or event is None:
+    """Take a typed answer from the owner before the agent sees it.
+
+    Return None for every other message, so it goes to the agent as before.
+    """
+    svc = _service
+    try:
+        if svc is None or event is None:
+            return None
+        source = getattr(event, "source", None)
+        if getattr(getattr(source, "platform", None), "value", "") != "matrix":
+            return None
+        room_id = str(getattr(source, "chat_id", "") or "")
+        event_id = str(getattr(event, "message_id", "") or "")
+        request = svc.match_text(
+            room_id, str(getattr(source, "user_id", "") or ""), str(getattr(event, "text", "") or ""),
+            reply_to=getattr(event, "reply_to_message_id", None) or None,
+            thread_id=getattr(source, "thread_id", None) or None)
+    except Exception as exc:
+        logger.warning("owner-questions: typed-answer match failed: %s", exc)
         return None
-    source = getattr(event, "source", None)
-    platform = getattr(getattr(source, "platform", None), "value", "")
-    if platform != "matrix":
+    if request is None:
         return None
-    handled = await _service.handle_text(
-        str(getattr(source, "chat_id", "") or ""), str(getattr(event, "message_id", "") or ""),
-        str(getattr(source, "user_id", "") or ""), str(getattr(event, "text", "") or ""))
-    return {"action": "skip", "reason": "owner-questions typed answer"} if handled else None
+    try:
+        await svc.answer_text(request, room_id, event_id)
+    except Exception as exc:
+        logger.warning("owner-questions: typed answer for %s failed: %s", request.identifier, exc)
+        try:
+            await svc.messenger.send_text(
+                room_id, f"Linear failed for {request.identifier}. Try again later.",
+                thread_id=request.thread_id, reply_to=event_id)
+        except Exception:
+            pass
+    return {"action": "skip", "reason": "owner-questions typed answer"}

@@ -57,14 +57,42 @@ class ParseTest(unittest.TestCase):
         self.assertIn(f"{fmt.KEYCAPS[0]} Start (recommended)", text)
         self.assertIn(f"{fmt.KEYCAPS[1]} Wait", text)
         self.assertIn("Deadline: 2027-01-20", text)
+        self.assertIn("`BUS-65 answer <number>`", text)
 
     def test_keycaps_match_the_built_in_picker(self):
-        self.assertEqual(fmt.KEYCAPS[0], "1️⃣")
+        self.assertEqual(fmt.KEYCAPS[0], "1\ufe0f\u20e3")
         self.assertEqual(fmt.KEYCAPS[9], "\U0001f51f")
+
+    def test_keycap_number_ignores_the_variation_selector(self):
+        self.assertEqual(fmt.keycap_number("2\ufe0f\u20e3", 2), 2)
+        self.assertEqual(fmt.keycap_number("2\u20e3", 2), 2)
+        self.assertEqual(fmt.keycap_number("\U0001f51f\ufe0f", 10), 10)
+        self.assertIsNone(fmt.keycap_number("3\u20e3", 2))
+        self.assertIsNone(fmt.keycap_number("\U0001f44d", 2))
+        self.assertIsNone(fmt.keycap_number("", 2))
 
     def test_answers(self):
         self.assertEqual(fmt.option_answer(2, "Wait: x"), "Owner answer: 2. Wait: x")
         self.assertEqual(fmt.text_answer("later"), "Owner answer: later")
+
+
+class TypedTest(unittest.TestCase):
+    def test_explicit_forms(self):
+        self.assertEqual(fmt.parse_typed("BUS-65 answer 2"), fmt.TypedAnswer("BUS-65", number=2))
+        self.assertEqual(fmt.parse_typed(" bus-41 Answer: apply in March "),
+                         fmt.TypedAnswer("BUS-41", text="apply in March"))
+
+    def test_question_shaped_messages_do_not_match(self):
+        for text in ("BUS-65: can you summarise the options?", "BUS-65 2", "What is BUS-65 about?",
+                     "BUS-65 answer", "BUS-65 answer two", ""):
+            self.assertIsNone(fmt.parse_typed(text), text)
+
+    def test_reply_forms(self):
+        self.assertEqual(fmt.parse_reply("2"), fmt.TypedAnswer("", number=2))
+        self.assertEqual(fmt.parse_reply("answer 2"), fmt.TypedAnswer("", number=2))
+        self.assertEqual(fmt.parse_reply("answer: wait a week"), fmt.TypedAnswer("", text="wait a week"))
+        for text in ("what does option 2 mean?", "ok", "2 or 3?", ""):
+            self.assertIsNone(fmt.parse_reply(text), text)
 
 
 if __name__ == "__main__":

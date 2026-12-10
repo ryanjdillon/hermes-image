@@ -26,16 +26,24 @@ class StoreTest(unittest.TestCase):
         issue_id, record = store.by_event("$e1")
         self.assertEqual(issue_id, "i1")
         self.assertEqual(record["options"], ["A", "B"])
-        self.assertEqual(store.by_identifier("BUS-65")[0], "i1")
 
     def test_answer_and_close_persist(self):
         store = QuestionStore(self.path)
         store.record_sent("i1", "BUS-65", "!room", "$e1", ["A", "B"])
         store.record_answer("i1", "BUS-65", "Owner answer: 1. A", "reaction")
-        store.record_closed("i1")
+        store.set_closed("i1", True)
         record = QuestionStore(self.path).get("i1")
         self.assertEqual(record["answer"]["text"], "Owner answer: 1. A")
         self.assertTrue(record["closed"])
+
+    def test_reopen(self):
+        store = QuestionStore(self.path)
+        store.record_sent("i1", "BUS-65", "!room", "$e1", ["A", "B"])
+        store.set_closed("i1", True)
+        store.set_closed("i1", False)
+        self.assertFalse(QuestionStore(self.path).get("i1")["closed"])
+        store.set_closed("unknown", True)  # no record: nothing to do
+        self.assertIsNone(store.get("unknown"))
 
     def test_answer_for_a_question_that_was_not_sent(self):
         store = QuestionStore(self.path)
@@ -48,11 +56,26 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["state.json"])
         self.assertEqual(json.loads(self.path.read_text())["version"], 1)
 
-    def test_unknown_version_fails(self):
-        self.path.parent.mkdir(parents=True)
-        self.path.write_text('{"version": 99}')
-        with self.assertRaises(ValueError):
-            QuestionStore(self.path)
+    def _assert_moved_aside(self, content):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(content)
+        with self.assertLogs("owner_questions", "ERROR"):
+            store = QuestionStore(self.path)
+        self.assertIsNone(store.by_event("$e1"))
+        names = [p.name for p in self.path.parent.iterdir()]
+        self.assertNotIn("state.json", names)
+        self.assertEqual(len([n for n in names if n.startswith("state.json.bad-")]), 1)
+        store.record_sent("i1", "BUS-65", "!room", "$e1", ["A", "B"])
+        self.assertTrue(QuestionStore(self.path).is_sent("i1"))
+
+    def test_corrupt_file_is_moved_aside(self):
+        self._assert_moved_aside("{not json")
+
+    def test_unknown_version_is_moved_aside(self):
+        self._assert_moved_aside('{"version": 99}')
+
+    def test_wrong_shape_is_moved_aside(self):
+        self._assert_moved_aside('{"version": 1, "questions": []}')
 
 
 if __name__ == "__main__":
