@@ -3,6 +3,8 @@
 One JSON file holds the state. Each write goes to a temporary file first and
 then replaces the old file, so a crash never leaves a half-written file. The
 file is on the Hermes data volume, so the state survives a pod restart.
+The write and the fsync run in a worker thread, so they do not stop the event
+loop. A lock keeps the writes in order.
 
 A file that is not valid JSON, or that has an unknown version, is moved aside
 to ``state.json.bad-<time>`` and the store starts empty. Then Hermes sends each
@@ -11,6 +13,7 @@ open question one more time.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -32,14 +35,15 @@ class QuestionStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._data: dict[str, Any] = self._load()
+        self._save_lock = asyncio.Lock()
 
     def _load(self) -> dict[str, Any]:
         try:
-            text = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_bytes()
         except FileNotFoundError:
             return _empty()
         try:
-            data = json.loads(text)
+            data = json.loads(raw.decode("utf-8"))
             valid = (isinstance(data, dict) and data.get("version") == VERSION
                      and isinstance(data.get("questions", {}), dict)
                      and isinstance(data.get("events", {}), dict))
@@ -54,13 +58,17 @@ class QuestionStore:
         data.setdefault("events", {})
         return data
 
-    def _save(self) -> None:
+    async def _save(self) -> None:
+        async with self._save_lock:
+            text = json.dumps(self._data, indent=2, sort_keys=True) + "\n"
+            await asyncio.to_thread(self._write, text)
+
+    def _write(self, text: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".state-", suffix=".json")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self._data, handle, indent=2, sort_keys=True)
-                handle.write("\n")
+                handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.path)
@@ -79,36 +87,40 @@ class QuestionStore:
         return (issue_id, question) if question else None
 
     def is_sent(self, issue_id: str) -> bool:
+        """True when the picker was sent or the question has an answer. A
+        question with an answer (for example a typed one) gets no picker."""
         question = self.get(issue_id)
-        return bool(question and question.get("event_id"))
+        return bool(question and (question.get("event_id") or question.get("answer")))
 
-    def record_sent(
+    async def record_sent(
         self, issue_id: str, identifier: str, room_id: str, event_id: str, options: list[str]
     ) -> None:
+        old = self.get(issue_id) or {}
         self._data["questions"][issue_id] = {
             "identifier": identifier,
             "room_id": room_id,
             "event_id": event_id,
             "options": list(options),
             "sent_at": time.time(),
-            "answer": None,
+            "answer": old.get("answer"),  # never drop an answer
             "closed": False,
         }
         self._data["events"][event_id] = issue_id
-        self._save()
+        await self._save()
 
-    def record_answer(self, issue_id: str, identifier: str, answer: str, via: str) -> None:
+    async def record_answer(self, issue_id: str, identifier: str, answer: str, via: str) -> None:
         question = self._data["questions"].setdefault(
             issue_id,
             {"identifier": identifier, "room_id": "", "event_id": "", "options": [],
              "sent_at": None, "answer": None, "closed": False},
         )
         question["answer"] = {"text": answer, "via": via, "at": time.time()}
-        self._save()
+        await self._save()
 
-    def set_closed(self, issue_id: str, closed: bool) -> None:
-        """Record the last known state. A reopened issue becomes open again."""
+    async def set_closed(self, issue_id: str, closed: bool) -> None:
+        """Record the last known state. A reopened issue becomes open again.
+        Its answer stays: see the README, "Reopened questions"."""
         question = self.get(issue_id)
         if question is not None and bool(question.get("closed")) != closed:
             question["closed"] = closed
-            self._save()
+            await self._save()

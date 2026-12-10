@@ -182,7 +182,9 @@ def _wire(client: Any, adapter: Any) -> None:
         except Exception as exc:
             logger.warning("owner-questions: reaction failed: %s", exc)
 
-    client.add_event_handler(_reaction_event_type(), on_reaction, wait_sync=True)
+    # wait_sync=False: mautrix runs the handler as a task, so the Linear calls
+    # of an answer do not stop the Matrix sync loop.
+    client.add_event_handler(_reaction_event_type(), on_reaction, wait_sync=False)
     if _watcher is None or _watcher.done():
         _watcher = asyncio.get_running_loop().create_task(_watch(svc, _state_dir))
     logger.info("owner-questions: wired; state %s", _state_dir / "state.json")
