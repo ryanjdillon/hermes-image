@@ -1,0 +1,27 @@
+name: test
+
+# Run the unit tests of the image plugins on each pull request. The tests use
+# the standard library only, so the job installs nothing. The image build runs
+# the same tests again in the Hermes virtualenv.
+#
+# Third-party actions are pinned by commit SHA: a tag is mutable.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  owner-questions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: unit tests
+        working-directory: plugins/owner-questions
+        run: PYTHONPATH=.:tests python3 -m unittest discover -s tests -v

@@ -58,3 +58,21 @@ from tools.lazy_deps import feature_missing; \
 missing = feature_missing('platform.matrix'); \
 print('platform.matrix missing:', missing); \
 sys.exit(1) if missing else print('E2EE deps OK')"
+
+# The owner-questions plugin (DIL-1139): the owner answers Linear owner
+# questions on Matrix with one reaction tap. It is a Hermes plugin, not a patch
+# of the upstream source. It uses the plugin API (register_platform_handler and
+# the pre_gateway_dispatch hook), so a base bump does not need a rebase. It is
+# an entry-point plugin, so the config must list it in plugins.enabled. See
+# plugins/owner-questions/README.md. The build fails when a test fails or when
+# Hermes does not find the entry point.
+COPY plugins/owner-questions /opt/owner-questions
+RUN uv pip install --python /opt/hermes/.venv/bin/python3 /opt/owner-questions \
+ && cd /opt/owner-questions \
+ && PYTHONPATH=tests /opt/hermes/.venv/bin/python3 -m unittest discover -s tests \
+ && cd /opt/hermes && /opt/hermes/.venv/bin/python3 -c "\
+import sys; sys.path.insert(0, '/opt/hermes'); \
+from hermes_cli.plugins_discovery import discover_entrypoint_manifests; \
+names = [m.name for m in discover_entrypoint_manifests()]; \
+print('entry-point plugins:', names); \
+sys.exit(0 if 'owner-questions' in names else 1)"

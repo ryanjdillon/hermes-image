@@ -20,9 +20,23 @@ not. E2EE only adds the encryption extra on top of that:
   drives the SQLite crypto store; without them encryption is disabled at startup
   with a confusing error.
 
+## Plugins
+
+The image also installs Hermes plugins from `plugins/`. A plugin uses the
+Hermes plugin API. It does not change the upstream source, so a base bump does
+not need a rebase.
+
+| Plugin | What it does |
+| --- | --- |
+| [`owner-questions`](plugins/owner-questions/README.md) | The owner answers Linear owner questions on Matrix with one reaction tap (DIL-1139). |
+
+A plugin starts only when the Hermes config lists it in `plugins.enabled`.
+The build runs the tests of each plugin. The `test` workflow runs them on
+each pull request.
+
 ## Build
 
-Pushes to `main` touching the `Dockerfile` build and publish automatically;
+Pushes to `main` touching the `Dockerfile` or `plugins/` build and publish automatically;
 `workflow_dispatch` rebuilds on demand, which is what you want after bumping the
 base image.
 
