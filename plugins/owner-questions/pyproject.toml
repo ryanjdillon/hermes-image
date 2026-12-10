@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-owner-questions"
+version = "0.1.0"
+description = "Answer Linear owner questions on Matrix with one reaction tap (DIL-1139)."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."hermes_agent.plugins"]
+owner-questions = "owner_questions"
+
+[tool.setuptools]
+packages = ["owner_questions"]
