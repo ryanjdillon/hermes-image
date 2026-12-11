@@ -28,7 +28,7 @@ not need a rebase.
 
 | Plugin | What it does |
 | --- | --- |
-| [`owner-questions`](plugins/owner-questions/README.md) | The owner answers Linear owner questions on Matrix with one reaction tap (DIL-1139). |
+| [`owner-questions`](plugins/owner-questions/README.md) | The owner answers Linear owner questions on Matrix with one reaction tap (DIL-1139), and chats with the Paperclip leads in Matrix (DIL-1150). |
 
 A plugin starts only when the Hermes config lists it in `plugins.enabled`.
 The build runs the tests of each plugin. The `test` workflow runs them on

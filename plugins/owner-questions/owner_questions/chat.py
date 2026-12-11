@@ -1,0 +1,643 @@
+"""The owner chats with the Paperclip leads in Matrix (DIL-1150).
+
+Each lead has one Matrix room. Two directions:
+
+- Outbound. The owner's text in a lead room goes to the Paperclip plugin as
+  ``owner_message``. A keycap tap on a card, or a reply to a card, goes as
+  ``answer``. Each POST is signed with HMAC-SHA256.
+- Inbound. The webhook-handler sidecar verifies each plugin message and
+  writes it as one JSON file to a queue directory. Hermes watches the
+  directory with inotify, sends each message to the lead's room and deletes
+  the file.
+
+No model is in the path. The module has no Matrix or Hermes imports: the
+wiring in ``matrix.py`` gives it a messenger.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Mapping, Optional
+
+from . import fmt
+from .service import Messenger
+from .store import write_atomic
+
+logger = logging.getLogger("owner_questions")
+
+LEAD_ROOMS_ENV = "OWNER_CHAT_LEAD_ROOMS"
+PLUGIN_URL_ENV = "OWNER_CHAT_PLUGIN_URL"
+SECRET_FILE_ENV = "OWNER_CHAT_SECRET_FILE"
+QUEUE_DIR_ENV = "OWNER_CHAT_QUEUE_DIR"
+DEFAULT_PLUGIN_URL = (
+    "http://paperclip.paperclip.svc.cluster.local:3100"
+    "/api/plugins/ryanjdillon.paperclip-linear-matrix/webhooks/owner-chat")
+DEFAULT_SECRET_FILE = "/run/owner-chat-secret/outbound"
+DEFAULT_QUEUE_DIR = "/run/owner-chat/queue"
+
+TIMESTAMP_HEADER = "X-Owner-Chat-Timestamp"
+DELIVERY_HEADER = "X-Owner-Chat-Delivery"
+SIGNATURE_HEADER = "X-Owner-Chat-Signature"
+# One namespace for the delivery ids: the same Matrix event always gives the
+# same delivery id, also after a restart, so the plugin drops a repeat.
+DELIVERY_NAMESPACE = uuid.UUID("5f0e7c52-6a43-4a5e-9c1e-0d2b5c1f1150")
+
+CARD_KINDS = {
+    "ask_user_questions": "Question",
+    "request_confirmation": "Confirmation",
+    "owner_question": "Owner question",
+}
+_NUMBER_LIST = re.compile(r"^\s*\d{1,2}(?:\s*[, ]\s*\d{1,2})+\s*$")
+
+
+class PluginError(RuntimeError):
+    """The plugin did not take a message. The text never holds the secret."""
+
+
+class InvalidMessage(ValueError):
+    """An inbound message that Hermes can never send. It is not retried."""
+
+
+# Config -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChatConfig:
+    lead_rooms: Mapping[str, str]
+    plugin_url: str
+    secret_file: Path
+    queue_dir: Path
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> Optional["ChatConfig"]:
+        """None when the lead rooms are not set. ValueError when they are bad.
+
+        Each value is stripped: s6-overlay adds a newline to container env values.
+        """
+        raw = (env.get(LEAD_ROOMS_ENV) or "").strip()
+        if not raw:
+            return None
+        rooms = json.loads(raw)
+        if (not isinstance(rooms, dict) or not rooms
+                or not all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in rooms.items())):
+            raise ValueError(f"{LEAD_ROOMS_ENV} must be a JSON object of lead to room id")
+        if len(set(rooms.values())) != len(rooms):
+            raise ValueError(f"{LEAD_ROOMS_ENV} gives one room to two leads")
+        return cls(
+            lead_rooms=dict(rooms),
+            plugin_url=(env.get(PLUGIN_URL_ENV) or "").strip() or DEFAULT_PLUGIN_URL,
+            secret_file=Path((env.get(SECRET_FILE_ENV) or "").strip() or DEFAULT_SECRET_FILE),
+            queue_dir=Path((env.get(QUEUE_DIR_ENV) or "").strip() or DEFAULT_QUEUE_DIR),
+        )
+
+    def lead_for_room(self, room_id: str) -> Optional[str]:
+        for lead, room in self.lead_rooms.items():
+            if room == room_id:
+                return lead
+        return None
+
+
+# Outbound -----------------------------------------------------------------
+
+
+def sign(secret: bytes, timestamp: str, body: bytes) -> str:
+    """``sha256=<hex>`` over ``<timestamp>.<raw body>``."""
+    digest = hmac.new(secret, timestamp.encode("ascii") + b"." + body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def delivery_id(matrix_event_id: str) -> str:
+    return str(uuid.uuid5(DELIVERY_NAMESPACE, matrix_event_id))
+
+
+class HttpTransport:
+    """POST bytes with urllib. Return the HTTP status. Raise OSError when no
+    response comes."""
+
+    def __init__(self, timeout: float = 5.0):
+        self.timeout = timeout
+
+    def post(self, url: str, body: bytes, headers: Mapping[str, str]) -> int:
+        request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+
+class PluginClient:
+    """Send signed messages to the Paperclip plugin.
+
+    A 5xx or no response is tried again with backoff under the same delivery
+    id. A 4xx is not: 401 means a bad signature, and the plugin never takes it.
+    The secret is read from the file for each message, so a rotation needs no
+    restart.
+    """
+
+    def __init__(
+        self, url: str, secret_file: Path, transport: HttpTransport, *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        backoff: tuple[float, ...] = (1.0, 3.0),
+    ):
+        self.url = url
+        self.secret_file = Path(secret_file)
+        self.transport = transport
+        self.clock = clock
+        self.sleep = sleep
+        self.backoff = backoff
+
+    def _secret(self) -> bytes:
+        try:
+            secret = self.secret_file.read_bytes().strip()
+        except OSError:
+            secret = b""
+        if not secret:
+            raise PluginError(f"no outbound secret in {self.secret_file}")
+        return secret
+
+    async def post(self, payload: Mapping[str, Any], delivery: str) -> None:
+        secret = self._secret()
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        failure = ""
+        for attempt in range(len(self.backoff) + 1):
+            if attempt:
+                await self.sleep(self.backoff[attempt - 1])
+            timestamp = str(int(self.clock()))
+            headers = {
+                "Content-Type": "application/json",
+                TIMESTAMP_HEADER: timestamp,
+                DELIVERY_HEADER: delivery,
+                SIGNATURE_HEADER: sign(secret, timestamp, body),
+            }
+            try:
+                status = await asyncio.to_thread(self.transport.post, self.url, body, headers)
+            except OSError as exc:
+                failure = f"no response ({type(exc).__name__})"
+                continue
+            if 200 <= status < 300:
+                return
+            if status < 500:
+                raise PluginError(f"plugin refused the message: HTTP {status}")
+            failure = f"HTTP {status}"
+        raise PluginError(f"plugin did not take the message: {failure}")
+
+
+# State --------------------------------------------------------------------
+
+STATE_VERSION = 1
+MAX_SENT = 2000
+MAX_CARDS = 2000
+
+
+def _empty() -> dict[str, Any]:
+    return {"version": STATE_VERSION, "cards": {}, "sent": []}
+
+
+class ChatStore:
+    """The map from a Matrix event id to a card, and the Matrix events that
+    went to the plugin. One JSON file, written atomically."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data = self._load()
+        self._sent = set(self._data["sent"])
+        self._lock = asyncio.Lock()
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return _empty()
+        except ValueError:
+            data = None
+        if not (isinstance(data, dict) and data.get("version") == STATE_VERSION
+                and isinstance(data.get("cards"), dict) and isinstance(data.get("sent"), list)):
+            aside = self.path.with_name(f"{self.path.name}.bad-{int(time.time())}")
+            os.replace(self.path, aside)
+            logger.error("owner-chat: bad state file moved to %s; starting empty", aside)
+            return _empty()
+        return data
+
+    async def _save(self) -> None:
+        async with self._lock:
+            text = json.dumps(self._data, indent=2, sort_keys=True) + "\n"
+            await asyncio.to_thread(write_atomic, self.path, text)
+
+    def card(self, event_id: str) -> Optional[dict[str, Any]]:
+        return self._data["cards"].get(event_id) if event_id else None
+
+    def card_for(self, issue_id: str, interaction_id: Optional[str]) -> Optional[tuple[str, dict[str, Any]]]:
+        """The newest card of an issue and interaction."""
+        found = [(event_id, card) for event_id, card in self._data["cards"].items()
+                 if card.get("issueId") == issue_id and card.get("interactionId") == interaction_id]
+        return max(found, key=lambda item: item[1].get("at") or 0) if found else None
+
+    async def record_card(self, event_id: str, card: dict[str, Any]) -> None:
+        self._data["cards"][event_id] = dict(card, at=time.time(), answered=None, resolved=None)
+        self._prune()
+        await self._save()
+
+    async def mark_answered(self, event_id: str, matrix_event_id: str) -> None:
+        self._data["cards"][event_id]["answered"] = matrix_event_id
+        await self._save()
+
+    async def mark_resolved(self, event_id: str, answer: str) -> None:
+        self._data["cards"][event_id]["resolved"] = answer
+        await self._save()
+
+    def was_sent(self, matrix_event_id: str) -> bool:
+        return matrix_event_id in self._sent
+
+    async def record_sent(self, matrix_event_id: str) -> None:
+        sent = self._data["sent"]
+        sent.append(matrix_event_id)
+        del sent[:-MAX_SENT]
+        self._sent = set(sent)
+        await self._save()
+
+    def _prune(self) -> None:
+        cards = self._data["cards"]
+        if len(cards) <= MAX_CARDS:
+            return
+        resolved = sorted((c.get("at") or 0, e) for e, c in cards.items() if c.get("resolved"))
+        for _, event_id in resolved[: len(cards) - MAX_CARDS]:
+            del cards[event_id]
+
+
+# The service ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChatRequest:
+    """Owner text that goes to the plugin."""
+
+    lead: str
+    text: str
+    card_event: Optional[str] = None  # set for a reply to a card
+    thread_id: Optional[str] = None
+
+
+def _choice(card: Mapping[str, Any], number: int) -> Optional[dict[str, Any]]:
+    options = card.get("options") or []
+    if 1 <= number <= len(options):
+        option = options[number - 1]
+        return {"index": option["index"], "label": option["label"]}
+    return None
+
+
+def card_text(lead: str, card: Mapping[str, Any]) -> str:
+    title = CARD_KINDS.get(card.get("kind", ""), "Question")
+    lines = [f"**{title} from {lead}**", "", str(card.get("prompt") or "")]
+    options = card.get("options") or []
+    if options:
+        lines.append("")
+        for position, option in enumerate(options):
+            mark = fmt.KEYCAPS[position] if position < len(fmt.KEYCAPS) else f"{position + 1}."
+            lines.append(f"{mark} {option['label']}")
+    lines.append("")
+    if card.get("multi"):
+        lines.append("Reply to this message with the numbers, for example `1, 3`, or with your own words.")
+    elif options:
+        lines.append("Tap a number to answer. Or reply to this message with the number or your own words.")
+    else:
+        lines.append("Reply to this message to answer.")
+    return "\n".join(lines)
+
+
+class OwnerChat:
+    def __init__(
+        self, *, config: ChatConfig, owner_matrix_user: str, messenger: Messenger,
+        client: PluginClient, store: ChatStore,
+    ):
+        self.config = config
+        self.owner = owner_matrix_user
+        self.messenger = messenger
+        self.client = client
+        self.store = store
+        self._answer_lock = asyncio.Lock()
+
+    # Outbound: owner text -------------------------------------------------
+
+    def match(
+        self, room_id: str, sender: str, text: str, *, reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> Optional[ChatRequest]:
+        """Owner text in a lead room, or None for a message that is not for a lead.
+
+        A ``BUS-n answer`` form is not for a lead: the owner-questions path
+        handles it.
+        """
+        if sender != self.owner or not text or not text.strip():
+            return None
+        lead = self.config.lead_for_room(room_id)
+        if lead is None or fmt.parse_typed(text) is not None:
+            return None
+        for related in (reply_to, thread_id):
+            card = self.store.card(related) if related else None
+            if card and card.get("room_id") == room_id:
+                return ChatRequest(lead, text, card_event=related, thread_id=thread_id)
+        return ChatRequest(lead, text, thread_id=thread_id)
+
+    async def send_request(self, request: ChatRequest, room_id: str, event_id: str) -> bool:
+        """POST the owner's text. Tell the owner when it fails. Return True when sent."""
+        if request.card_event is None:
+            payload = {"type": "owner_message", "lead": request.lead, "matrixEventId": event_id,
+                       "text": request.text}
+            return await self._post(payload, event_id, room_id, thread_id=request.thread_id,
+                                    reply_to=event_id, what="message")
+        card = self.store.card(request.card_event) or {}
+        choice, text = self._reply_answer(card, request.text)
+        if choice is None and text is None:
+            await self._say(room_id, f"Options are 1 to {len(card.get('options') or [])}.",
+                            request.card_event, event_id)
+            return False
+        return await self._answer(request.card_event, card, choice, text, event_id, room_id, reply_to=event_id)
+
+    @staticmethod
+    def _reply_answer(card: Mapping[str, Any], text: str) -> tuple[Optional[dict], Optional[str]]:
+        """A reply to a card: a number is an option, other text is the answer.
+
+        Return (None, None) for a number that is not an option.
+        """
+        options = card.get("options") or []
+        if card.get("multi") and _NUMBER_LIST.match(text):
+            numbers = [int(n) for n in re.findall(r"\d+", text)]
+            picked = [_choice(card, n) for n in numbers]
+            if not all(picked):
+                return None, None
+            return None, "; ".join(f"{p['index']}. {p['label']}" for p in picked)
+        reply = fmt.parse_reply(text)
+        if reply is not None and reply.number is not None and options:
+            choice = _choice(card, reply.number)
+            return (choice, None) if choice else (None, None)
+        if reply is not None and reply.text is not None:
+            return None, reply.text
+        return None, text.strip()
+
+    # Outbound: tap --------------------------------------------------------
+
+    async def handle_reaction(self, room_id: str, sender: str, reacts_to: str, key: str, event_id: str) -> bool:
+        """A keycap tap on a card. Return True when the answer went to the plugin."""
+        if sender != self.owner or not event_id:
+            return False
+        card = self.store.card(reacts_to)
+        if not card or card.get("room_id") != room_id or card.get("multi"):
+            return False
+        if card.get("answered") or card.get("resolved"):
+            return False
+        number = fmt.keycap_number(key, min(len(card.get("options") or []), len(fmt.KEYCAPS)))
+        if number is None:
+            return False
+        return await self._answer(reacts_to, card, _choice(card, number), None, event_id, room_id, reply_to=None)
+
+    async def _answer(
+        self, card_event: str, card: Mapping[str, Any], choice: Optional[dict], text: Optional[str],
+        event_id: str, room_id: str, *, reply_to: Optional[str],
+    ) -> bool:
+        async with self._answer_lock:
+            current = self.store.card(card_event) or {}
+            if current.get("answered") or current.get("resolved"):
+                if reply_to:
+                    await self._say(room_id, "This card has an answer already. I did not send it again.",
+                                    card_event, reply_to)
+                return False
+            payload = {"type": "answer", "issueId": card.get("issueId"),
+                       "interactionId": card.get("interactionId"), "choice": choice, "text": text,
+                       "matrixEventId": event_id}
+            sent = await self._post(payload, event_id, room_id, thread_id=card_event, reply_to=reply_to,
+                                    what="answer")
+            if sent:
+                await self.store.mark_answered(card_event, event_id)
+                await self._react(room_id, card_event, "✅")
+            return sent
+
+    async def _post(
+        self, payload: dict, event_id: str, room_id: str, *, thread_id: Optional[str],
+        reply_to: Optional[str], what: str,
+    ) -> bool:
+        if self.store.was_sent(event_id):
+            return True  # the same Matrix event again, for example after a restart
+        try:
+            await self.client.post(payload, delivery_id(event_id))
+        except Exception as exc:
+            logger.warning("owner-chat: %s %s to %s failed: %s", payload["type"], event_id,
+                           payload.get("lead") or payload.get("issueId"), exc)
+            again = "Tap again" if what == "answer" and reply_to is None else "Send it again"
+            await self._say(room_id, f"Paperclip did not get your {what}. {again} later.", thread_id, reply_to)
+            return False
+        await self.store.record_sent(event_id)
+        return True
+
+    # Inbound ----------------------------------------------------------------
+
+    async def deliver(self, message: Mapping[str, Any]) -> bool:
+        """Send one plugin message to Matrix.
+
+        Return True when it is sent (the file can go), False when Matrix
+        failed (keep the file). Raise InvalidMessage for a message that can
+        never be sent.
+        """
+        kind = message.get("type") if isinstance(message, Mapping) else None
+        if kind == "agent_message":
+            room_id = self._room(message)
+            text = message.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise InvalidMessage("agent_message without text")
+            author = str(message.get("author") or message["lead"])
+            return bool(await self._send(room_id, f"**{author}:** {text}"))
+        if kind == "card":
+            return await self._deliver_card(message)
+        if kind == "card_resolved":
+            return await self._deliver_resolved(message)
+        raise InvalidMessage(f"unknown type {kind!r}")
+
+    def _room(self, message: Mapping[str, Any]) -> str:
+        room_id = self.config.lead_rooms.get(str(message.get("lead") or ""))
+        if not room_id:
+            raise InvalidMessage(f"no room for lead {message.get('lead')!r}")
+        return room_id
+
+    async def _deliver_card(self, message: Mapping[str, Any]) -> bool:
+        room_id = self._room(message)
+        issue_id = message.get("issueId")
+        prompt = message.get("prompt")
+        if not isinstance(issue_id, str) or not issue_id or not isinstance(prompt, str):
+            raise InvalidMessage("card without issueId or prompt")
+        options = []
+        for option in message.get("options") or []:
+            if not (isinstance(option, Mapping) and isinstance(option.get("index"), int)
+                    and isinstance(option.get("label"), str)):
+                raise InvalidMessage("card with a bad option")
+            options.append({"index": option["index"], "label": option["label"]})
+        card = {"lead": message["lead"], "room_id": room_id, "issueId": issue_id,
+                "interactionId": message.get("interactionId"), "kind": message.get("kind"),
+                "prompt": prompt, "options": options, "multi": bool(message.get("multi"))}
+        event_id = await self._send(room_id, card_text(message["lead"], card))
+        if not event_id:
+            return False
+        await self.store.record_card(event_id, card)
+        if not card["multi"]:
+            for key in fmt.KEYCAPS[: len(options)]:
+                await self._react(room_id, event_id, key)
+        return True
+
+    async def _deliver_resolved(self, message: Mapping[str, Any]) -> bool:
+        issue_id = message.get("issueId")
+        if not isinstance(issue_id, str) or not issue_id:
+            raise InvalidMessage("card_resolved without issueId")
+        found = self.store.card_for(issue_id, message.get("interactionId"))
+        if found is None:
+            raise InvalidMessage(f"card_resolved for an unknown card on {issue_id}")
+        event_id, card = found
+        if card.get("resolved"):
+            return True
+        answer = str(message.get("answer") or "").strip() or "(no text)"
+        if not await self._send(card["room_id"], f"Answered: {answer}", thread_id=event_id):
+            return False
+        await self.store.mark_resolved(event_id, answer)
+        return True
+
+    # Matrix -----------------------------------------------------------------
+
+    async def _send(self, room_id: str, text: str, *, thread_id: Optional[str] = None,
+                    reply_to: Optional[str] = None) -> Optional[str]:
+        try:
+            return await self.messenger.send_text(room_id, text, thread_id=thread_id, reply_to=reply_to)
+        except Exception as exc:
+            logger.warning("owner-chat: Matrix send to %s failed: %s", room_id, exc)
+            return None
+
+    async def _say(self, room_id: str, text: str, thread_id: Optional[str], reply_to: Optional[str]) -> None:
+        if not await self._send(room_id, text, thread_id=thread_id, reply_to=reply_to):
+            logger.warning("owner-chat: could not tell the owner in %s", room_id)
+
+    async def _react(self, room_id: str, event_id: str, key: str) -> None:
+        try:
+            await self.messenger.react(room_id, event_id, key)
+        except Exception as exc:  # one failed reaction does not stop a card
+            logger.warning("owner-chat: reaction %s on %s failed: %s", key, event_id, exc)
+
+
+# The queue ------------------------------------------------------------------
+
+
+class QueueInbox:
+    """Send the files in the queue directory to Matrix, oldest name first.
+
+    The sidecar writes each file to a temporary name that starts with a dot
+    and then renames it, so a file without a dot is complete. A file that can
+    never be sent is renamed to ``.bad-<name>`` and logged. When Matrix fails,
+    the file stays and the drain stops; the next file event or the next
+    Matrix connect drains again.
+    """
+
+    def __init__(self, directory: Path, deliver: Callable[[Mapping[str, Any]], Awaitable[bool]]):
+        self.directory = Path(directory)
+        self.deliver = deliver
+        self._pending = False
+        self._task: Optional[asyncio.Task] = None
+
+    def request(self) -> None:
+        """Ask for a drain. Cheap; never raises. Used as the inotify callback."""
+        self._pending = True
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def wait(self) -> None:
+        """Wait for the running drain (tests and shutdown)."""
+        while self._task is not None and not self._task.done():
+            await self._task
+
+    async def _run(self) -> None:
+        while self._pending:
+            self._pending = False
+            try:
+                await self.drain()
+            except Exception as exc:
+                logger.warning("owner-chat: queue drain failed: %s", exc)
+
+    def _files(self) -> list[Path]:
+        return sorted(p for p in self.directory.iterdir()
+                      if p.is_file() and not p.name.startswith(".") and p.suffix == ".json")
+
+    async def drain(self) -> int:
+        """Return the number of files sent."""
+        done = 0
+        for path in self._files():
+            try:
+                message = json.loads(path.read_text(encoding="utf-8"))
+                sent = await self.deliver(message)
+            except FileNotFoundError:
+                continue
+            except (ValueError, InvalidMessage) as exc:  # bad JSON or a message that never fits
+                self._set_aside(path, exc)
+                continue
+            except Exception as exc:
+                self._set_aside(path, exc)
+                continue
+            if not sent:
+                logger.warning("owner-chat: Matrix send failed; %s waits", path.name)
+                return done
+            path.unlink(missing_ok=True)
+            done += 1
+        return done
+
+    def _set_aside(self, path: Path, exc: Exception) -> None:
+        aside = path.with_name(f".bad-{path.name}")
+        try:
+            os.replace(path, aside)
+        except OSError as move_error:
+            logger.error("owner-chat: cannot move %s aside: %s", path.name, move_error)
+        logger.error("owner-chat: %s not sent and moved to %s: %s", path.name, aside.name, exc)
+
+
+# The gateway hook ----------------------------------------------------------
+
+
+async def dispatch(chat: Optional[OwnerChat], event: Any) -> Optional[dict]:
+    """The pre_gateway_dispatch part of the chat. Never raises.
+
+    Return skip for owner text in a lead room, so the agent does not see it,
+    and None for every other message.
+    """
+    if chat is None or event is None:
+        return None
+    try:
+        source = getattr(event, "source", None)
+        if getattr(getattr(source, "platform", None), "value", "") != "matrix":
+            return None
+        room_id = str(getattr(source, "chat_id", "") or "")
+        event_id = str(getattr(event, "message_id", "") or "")
+        request = chat.match(
+            room_id, str(getattr(source, "user_id", "") or ""), str(getattr(event, "text", "") or ""),
+            reply_to=getattr(event, "reply_to_message_id", None) or None,
+            thread_id=getattr(source, "thread_id", None) or None)
+    except Exception as exc:
+        logger.warning("owner-chat: match failed: %s", exc)
+        return None
+    if request is None:
+        return None
+    try:
+        await chat.send_request(request, room_id, event_id)
+    except Exception as exc:
+        logger.warning("owner-chat: send for %s failed: %s", event_id, exc)
+        try:
+            await chat.messenger.send_text(room_id, "Paperclip did not get your message. Send it again later.",
+                                           thread_id=request.thread_id, reply_to=event_id)
+        except Exception:
+            pass
+    return {"action": "skip", "reason": "owner-chat"}

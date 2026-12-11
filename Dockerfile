@@ -60,9 +60,10 @@ print('platform.matrix missing:', missing); \
 sys.exit(1) if missing else print('E2EE deps OK')"
 
 # The owner-questions plugin (DIL-1139): the owner answers Linear owner
-# questions on Matrix with one reaction tap. It is a Hermes plugin, not a patch
-# of the upstream source. It uses the plugin API (register_platform_handler and
-# the pre_gateway_dispatch hook), so a base bump does not need a rebase. It is
+# questions on Matrix with one reaction tap, and chats with the Paperclip leads
+# (DIL-1150). It is a Hermes plugin, not a patch of the upstream source. It
+# uses the plugin API (register_platform_handler and the pre_gateway_dispatch
+# hook), so a base bump does not need a rebase. It is
 # an entry-point plugin, so the config must list it in plugins.enabled. See
 # plugins/owner-questions/README.md. The build fails when a test fails or when
 # Hermes does not find the entry point.

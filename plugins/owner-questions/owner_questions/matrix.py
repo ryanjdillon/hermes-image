@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from . import chat as owner_chat
+from .inotify import DirectoryWatcher
 from .linear import LinearClient
 from .service import OwnerQuestions
 from .store import QuestionStore
@@ -47,17 +49,30 @@ _messenger: Optional[AdapterMessenger] = None
 _watcher: Optional[asyncio.Task] = None
 _state_dir: Optional[Path] = None
 
+_chat: Optional[owner_chat.OwnerChat] = None
+_chat_messenger: Optional[AdapterMessenger] = None
+_chat_inbox: Optional[owner_chat.QueueInbox] = None
+_chat_watcher: Optional[DirectoryWatcher] = None
+
 
 def service() -> Optional[OwnerQuestions]:
     return _service
 
 
+def chat() -> Optional[owner_chat.OwnerChat]:
+    return _chat
+
+
 def _reset() -> None:
-    """Forget the service (tests)."""
+    """Forget the services (tests)."""
     global _service, _messenger, _watcher, _state_dir
+    global _chat, _chat_messenger, _chat_inbox, _chat_watcher
     if _watcher is not None and not _watcher.done():
         _watcher.cancel()
+    if _chat_watcher is not None:
+        _chat_watcher.close()
     _service = _messenger = _watcher = _state_dir = None
+    _chat = _chat_messenger = _chat_inbox = _chat_watcher = None
 
 
 def _hermes_home() -> Path:
@@ -142,11 +157,19 @@ async def _watch(svc: OwnerQuestions, state_dir: Path, first_delay: float = FIRS
 
 
 def wire(client: Any, adapter: Any) -> None:
-    """The platform handler factory for Matrix. It never raises."""
+    """The platform handler factory for Matrix. It never raises.
+
+    The owner questions and the owner chat start one by one. A failure of one
+    does not stop the other.
+    """
     try:
         _wire(client, adapter)
     except Exception as exc:
         logger.error("owner-questions: not started: %s", exc, exc_info=True)
+    try:
+        wire_chat(client, adapter, os.environ, _hermes_home() / STATE_DIR_NAME, _reaction_event_type())
+    except Exception as exc:
+        logger.error("owner-chat: not started: %s", exc, exc_info=True)
 
 
 def _wire(client: Any, adapter: Any) -> None:
@@ -190,11 +213,67 @@ def _wire(client: Any, adapter: Any) -> None:
     logger.info("owner-questions: wired; state %s", _state_dir / "state.json")
 
 
+def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_type: Any) -> None:
+    """Start the owner chat (DIL-1150) when OWNER_CHAT_LEAD_ROOMS is set.
+
+    Add a reaction handler for card taps, drain the queue (the files that came
+    while Hermes was down or Matrix failed) and watch the queue with inotify.
+    """
+    global _chat, _chat_messenger, _chat_inbox, _chat_watcher
+    if _chat is not None:
+        _chat_messenger.adapter = adapter  # a reconnect builds a new adapter client
+    else:
+        config = owner_chat.ChatConfig.from_env(env)
+        if config is None:
+            logger.info("owner-chat: off; %s is not set", owner_chat.LEAD_ROOMS_ENV)
+            return
+        owner = _owner_matrix_user(adapter)
+        if not owner:
+            logger.error("owner-chat: not started; no owner Matrix user")
+            return
+        if not config.queue_dir.is_dir():
+            logger.error("owner-chat: not started; no queue directory %s", config.queue_dir)
+            return
+        messenger = AdapterMessenger(adapter)
+        _chat = owner_chat.OwnerChat(
+            config=config, owner_matrix_user=owner, messenger=messenger,
+            client=owner_chat.PluginClient(config.plugin_url, config.secret_file, owner_chat.HttpTransport()),
+            store=owner_chat.ChatStore(state_dir / "chat.json"))
+        _chat_messenger = messenger
+        _chat_inbox = owner_chat.QueueInbox(config.queue_dir, _chat.deliver)
+    chat_service, inbox = _chat, _chat_inbox
+
+    async def on_reaction(event: Any) -> None:
+        try:
+            room, sender, reacts_to, key = reaction_fields(event)
+            await chat_service.handle_reaction(room, sender, reacts_to, key, str(getattr(event, "event_id", "") or ""))
+        except Exception as exc:
+            logger.warning("owner-chat: reaction failed: %s", exc)
+
+    client.add_event_handler(reaction_type, on_reaction, wait_sync=False)
+    loop = asyncio.get_running_loop()
+    if _chat_watcher is None:
+        watcher = DirectoryWatcher(chat_service.config.queue_dir, inbox.request)
+        watcher.start(loop)
+        _chat_watcher = watcher
+    inbox.request()
+    logger.info("owner-chat: wired; leads %s; queue %s", ", ".join(sorted(chat_service.config.lead_rooms)),
+                chat_service.config.queue_dir)
+
+
 async def pre_gateway_dispatch(event: Any = None, **_: Any) -> Optional[dict]:
-    """Take a typed answer from the owner before the agent sees it.
+    """Take a typed answer or owner chat text before the agent sees it.
 
     Return None for every other message, so it goes to the agent as before.
     """
+    result = await _owner_questions_dispatch(event)
+    if result is not None:
+        return result
+    return await owner_chat.dispatch(_chat, event)
+
+
+async def _owner_questions_dispatch(event: Any) -> Optional[dict]:
+    """Take a typed answer from the owner. None for every other message."""
     svc = _service
     try:
         if svc is None or event is None:

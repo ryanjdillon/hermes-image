@@ -27,6 +27,22 @@ VERSION = 1
 logger = logging.getLogger("owner_questions")
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Write to a temporary file in the same directory, fsync it and then
+    replace ``path``. A crash never leaves a half-written file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def _empty() -> dict[str, Any]:
     return {"version": VERSION, "questions": {}, "events": {}}
 
@@ -64,17 +80,7 @@ class QuestionStore:
             await asyncio.to_thread(self._write, text)
 
     def _write(self, text: str) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".state-", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        write_atomic(self.path, text)
 
     def get(self, issue_id: str) -> Optional[dict[str, Any]]:
         return self._data["questions"].get(issue_id)
