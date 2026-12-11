@@ -172,7 +172,7 @@ before, with or without it.
   HMAC-SHA256 over `<timestamp>.<raw body>`, with `X-Owner-Chat-Timestamp`
   and `X-Owner-Chat-Delivery`. The plugin reply is in the next section.
 
-### Plugin reply (contract v1.2)
+### Plugin reply (contract v1.2, also v1.3)
 
 The Paperclip host writes the whole webhook reply, not the plugin
 (`server/src/routes/plugins.ts` in Paperclip v2026.1117.0). A plugin that
@@ -189,10 +189,57 @@ throws gives a 502 with the thrown message in `error`. Thus a refusal is a
 
 The plugin reasons are `bad_signature`, `missing_headers`, `stale`,
 `invalid`, `unknown_lead`, `not_found`, `not_for_owner`, `bad_choice` and
-`not_configured`. Hermes reads at most 64 KiB of the body, also of an error
+`not_configured`; v1.3 adds `bad_answer`, `not_current` and `no_queue` (see
+"Decision queue"). Hermes reads at most 64 KiB of the body, also of an error
 body. The reason is the first word after the colon. Only a reason of 1 to
 64 characters from `A-Z a-z 0-9 _ . -` goes to the owner. Hermes shows a
 different reason as `refused`.
+
+### Decision queue (contract v1.3)
+
+The plugin can send the owner's decisions to a lead room one at a time
+(DIL-1158; the plugin's README has the queue rules). Hermes keeps the mode
+of each room's queue in `chat.json` (`queues`): active or not, and the
+current decision id. A decision card makes the queue active with its
+decision. A `queue_state` sets the mode as the plugin says.
+
+While the room's queue is active, every owner message in the room answers
+the current decision. Hermes sends it as
+`{"type":"answer","decisionId","issueId","interactionId","choice":null,"text","matrixEventId"}`,
+with the raw text. The plugin parses it: `1` or `1, 3` are options, other
+text is the owner's own words. A reply to a card and a `BUS-n answer` form
+are answers too while the queue is active.
+
+Two commands, as the whole message, in any case, with an optional full
+stop:
+
+| Owner sends | Hermes sends | Then |
+| --- | --- | --- |
+| `pause` | `queue_pause` | The room is chat at once. The plugin answers with `queue_state` `paused`. |
+| `decide` | `queue_resume` | The plugin sends the current decision again, or says that none waits. |
+
+The commands go to the plugin also when the queue is not active: `pause`
+before a decision arrives keeps the room in chat.
+
+A keycap tap on a decision card sends `answer` with the decision id and the
+choice. Taps on cards without a decision work as before.
+
+| `queue_state` `event` | Line for the owner |
+| --- | --- |
+| `started`, `resumed` | None. The decision card follows or came first. |
+| `paused` | ``Paused. N decisions waiting — send `decide` to go on.`` |
+| `waiting` | ``N decisions waiting — send `decide` `` (new decisions while paused) |
+| `done` | `done: N decided`. The room is chat again. |
+| `empty` | `No decisions waiting.` |
+
+| Refusal reason | Line for the owner |
+| --- | --- |
+| `bad_answer` | `Reply with an option number or your own words.` (or `Reply with an option number.` when the decision takes no own words). The queue waits. |
+| `not_current` | ``That decision is not open now. Send `decide` to see the current one.`` |
+| `no_queue` | `This room has no decision queue.` |
+
+The webhook-handler sidecar must take `queue_state` (nix-config
+`OWNER_CHAT_TYPES`); an older one refuses it with 400.
 
 ### Matrix settings for the lead rooms
 
@@ -215,6 +262,8 @@ timer. For each file, in name order:
 | `agent_message` | `**<author>:** <text>` |
 | `card` | The prompt, the numbered options and one keycap for each option. `owner_question` cards get the same keycaps. |
 | `card_resolved` | `Answered: <answer>`, a reply to the card. Taps then do nothing. |
+| `card` with `decision` (v1.3) | `**Decision <position> of <total> from <lead>**`, the prompt, the options (the recommended one marked, each with its effect), `Context: …`, and how to answer. Keycaps as for a card. The room's queue is then active with this decision. |
+| `queue_state` (v1.3) | Keeps the room's queue mode; a short line for the owner, see "Decision queue". |
 
 Hermes deletes a file after the send. When Matrix fails, the file stays and
 Hermes sends it at the next file event or the next Matrix connect. A file that
