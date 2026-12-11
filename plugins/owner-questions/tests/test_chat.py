@@ -562,6 +562,153 @@ class TakeTest(ChatCase):
                           ("third", "$third", chat.delivery_id("$third"))])
 
 
+DECISION = dict(
+    CARD, interactionId=None, kind="owner_question", issueId="issue-oq",
+    options=[{"index": 1, "label": "Start", "effect": "the CoS opens the POC sprint.", "recommended": True},
+             {"index": 2, "label": "Wait", "effect": "no action until the next review."}],
+    decision={"id": "oq:issue-oq", "position": 2, "total": 5, "context": "The bench test passed.", "other": True})
+
+
+def queue_state(event, active=False, decision_id=None, waiting=0, decided=0, lead="cos"):
+    return {"type": "queue_state", "lead": lead, "active": active, "decisionId": decision_id, "event": event,
+            "waiting": waiting, "decided": decided}
+
+
+class DecisionQueueTest(ChatCase):
+    """The decision queue of a lead room (contract v1.3, DIL-1158)."""
+
+    def setUp(self):
+        super().setUp()
+        self.messenger.react.return_value = "$pending"
+
+    async def say(self, text, event_id="$m1"):
+        self.assertTrue(self.chat.take(COS_ROOM, OWNER, text, event_id))
+        await self.chat.wait_idle()
+
+    async def test_a_decision_card_shows_the_place_the_options_and_the_context(self):
+        self.messenger.send_text.return_value = "$decision"
+        self.assertTrue(await self.chat.deliver(DECISION))
+        self.assertEqual(self.messenger.send_text.await_args.args[1], "\n".join([
+            "**Decision 2 of 5 from cos**", "", "Start the POC?", "",
+            f"{fmt.KEYCAPS[0]} Start (recommended): the CoS opens the POC sprint.",
+            f"{fmt.KEYCAPS[1]} Wait: no action until the next review.", "",
+            "Context: The bench test passed.", "",
+            "Reply with a number, or with your own words. Send `pause` to chat."]))
+        self.assertEqual([c.args[2] for c in self.messenger.react.await_args_list], list(fmt.KEYCAPS[:2]))
+        self.assertEqual(ChatStore(self.store_path).queue("cos"), {"active": True, "decisionId": "oq:issue-oq"})
+
+    async def test_a_multi_decision_asks_for_numbers_and_gets_no_keycaps(self):
+        multi = dict(DECISION, multi=True, decision=dict(DECISION["decision"], other=False, context=None))
+        await self.chat.deliver(multi)
+        self.assertTrue(self.messenger.send_text.await_args.args[1].endswith(
+            "Reply with one or more numbers, for example `1, 3`. Send `pause` to chat."))
+        self.messenger.react.assert_not_awaited()
+
+    async def test_while_active_each_owner_message_answers_the_decision(self):
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say("  1, 3 ")
+        payload, delivery = self.posted()
+        self.assertEqual(payload, {"type": "answer", "decisionId": "oq:issue-oq", "issueId": "issue-oq",
+                                   "interactionId": None, "choice": None, "text": "  1, 3 ",
+                                   "matrixEventId": "$m1"})
+        self.assertEqual(delivery, chat.delivery_id("$m1"))
+        await self.say("BUS-65 answer 2", event_id="$m2")  # also a BUS form: the room is the queue
+        self.assertEqual(self.posted()[0]["text"], "BUS-65 answer 2")
+
+    async def test_a_bad_answer_gets_the_hint_and_the_queue_waits(self):
+        await self.send_card(DECISION, event_id="$decision")
+        self.client.post.side_effect = PluginError("refused", reason="bad_answer")
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("7")
+        self.messenger.send_text.assert_awaited_once_with(COS_ROOM, chat.BAD_ANSWER, thread_id=None,
+                                                          reply_to="$m1")
+        self.assertTrue(ChatStore(self.store_path).queue("cos")["active"])
+
+    async def test_numbers_only_hint_when_own_words_are_not_allowed(self):
+        await self.send_card(dict(DECISION, decision=dict(DECISION["decision"], other=False)), event_id="$d")
+        self.client.post.side_effect = PluginError("refused", reason="bad_answer")
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("maybe")
+        self.assertEqual(self.messenger.send_text.await_args.args[1], chat.BAD_ANSWER_NUMBER)
+
+    async def test_an_old_decision_gets_the_not_current_hint(self):
+        await self.send_card(DECISION, event_id="$decision")
+        self.client.post.side_effect = PluginError("refused", reason="not_current")
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("1")
+        self.assertEqual(self.messenger.send_text.await_args.args[1], chat.NOT_CURRENT)
+
+    async def test_pause_returns_the_room_to_chat_at_once(self):
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say("Pause.")
+        self.assertEqual(self.posted()[0], {"type": "queue_pause", "lead": "cos", "matrixEventId": "$m1"})
+        self.assertFalse(ChatStore(self.store_path).queue("cos")["active"])
+        await self.say("Status?", event_id="$m2")
+        self.assertEqual(self.posted()[0]["type"], "owner_message")
+
+    async def test_decide_resumes_also_when_the_queue_is_off(self):
+        await self.say("decide")
+        self.assertEqual(self.posted()[0], {"type": "queue_resume", "lead": "cos", "matrixEventId": "$m1"})
+        self.assertFalse(ChatStore(self.store_path).queue("cos")["active"])  # the card makes it active
+
+    async def test_a_refused_pause_keeps_the_queue(self):
+        await self.send_card(DECISION, event_id="$decision")
+        self.client.post.side_effect = PluginError("refused", reason="no_queue")
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("pause")
+        self.assertEqual(self.messenger.send_text.await_args.args[1], chat.NO_QUEUE)
+        self.assertTrue(ChatStore(self.store_path).queue("cos")["active"])
+
+    async def test_a_command_is_the_whole_message(self):
+        await self.say("pause the sprint")
+        self.assertEqual(self.posted()[0]["type"], "owner_message")
+
+    async def test_a_tap_on_the_decision_card_names_the_decision(self):
+        card = await self.send_card(DECISION, event_id="$decision")
+        self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap"))
+        self.assertEqual(self.posted()[0], {"type": "answer", "decisionId": "oq:issue-oq", "issueId": "issue-oq",
+                                            "interactionId": None, "choice": {"index": 1, "label": "Start"},
+                                            "text": None, "matrixEventId": "$tap"})
+
+    async def test_queue_state_sets_the_mode_and_tells_the_owner(self):
+        cases = [
+            (queue_state("started", True, "oq:1", waiting=3), None, True),
+            (queue_state("paused", waiting=2), "Paused. 2 decisions waiting — send `decide` to go on.", False),
+            (queue_state("waiting", waiting=1), "1 decision waiting — send `decide`", False),
+            (queue_state("resumed", True, "oq:1", waiting=1), None, True),
+            (queue_state("done", decided=3), "done: 3 decided", False),
+            (queue_state("empty"), "No decisions waiting.", False),
+        ]
+        for message_, notice, active in cases:
+            with self.subTest(event=message_["event"]):
+                self.messenger.reset_mock()
+                self.assertTrue(await self.chat.deliver(message_))
+                if notice is None:
+                    self.messenger.send_text.assert_not_awaited()
+                else:
+                    self.messenger.send_text.assert_awaited_once_with(COS_ROOM, notice, thread_id=None,
+                                                                      reply_to=None)
+                self.assertEqual(self.chat.store.queue("cos")["active"], active)
+
+    async def test_a_failed_notice_keeps_the_file(self):
+        self.messenger.send_text.return_value = None
+        self.assertFalse(await self.chat.deliver(queue_state("done", decided=1)))
+
+    async def test_bad_queue_states_can_never_be_sent(self):
+        for bad in (queue_state("done", lead="cfo"), queue_state("nope"), queue_state("started", True, None),
+                    dict(queue_state("done"), active="no"), dict(queue_state("done"), waiting=-1),
+                    dict(DECISION, decision={"id": "x"})):
+            with self.subTest(bad=bad), self.assertRaises(chat.InvalidMessage):
+                await self.chat.deliver(bad)
+
+    async def test_the_queue_mode_survives_a_restart_and_an_old_file_loads(self):
+        await self.chat.deliver(queue_state("started", True, "oq:1", waiting=1))
+        self.assertEqual(ChatStore(self.store_path).queue("cos"), {"active": True, "decisionId": "oq:1"})
+        old = self.tmp / "old.json"
+        old.write_text(json.dumps({"version": 1, "cards": {}, "sent": []}))
+        self.assertEqual(ChatStore(old).queue("cos"), {"active": False, "decisionId": None})
+
+
 class StoreTest(TmpCase):
     def test_cards_older_than_30_days_are_dropped(self):
         old = time.time() - chat.CARD_MAX_AGE_SECONDS - 60
