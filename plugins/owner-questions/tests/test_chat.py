@@ -26,11 +26,17 @@ COS_ROOM = "!cos:matrix.org"
 OTHER_ROOM = "!home:matrix.org"
 HMAC_MATERIAL = b"outbound-test-material"
 NOW = 1_765_000_000
-OK = HttpReply(200, b'{"ok":true}')
+OK = HttpReply(200, b'{"deliveryId":"d-1","status":"success"}')
+REASONS = ("bad_signature", "missing_headers", "stale", "invalid", "unknown_lead", "not_found",
+           "not_for_owner", "bad_choice", "not_configured")
+
+
+def failed(error):
+    return HttpReply(502, json.dumps({"deliveryId": "d-1", "status": "failed", "error": error}).encode())
 
 
 def refused(reason):
-    return HttpReply(200, json.dumps({"ok": False, "reason": reason}).encode())
+    return failed(f"owner-chat refused: {reason}")
 
 CARD = {"type": "card", "lead": "cos", "issueId": "issue-1", "interactionId": "ia-1",
         "kind": "ask_user_questions", "prompt": "Start the POC?",
@@ -140,6 +146,13 @@ class PluginClientTest(TmpCase):
         self.assertEqual({c.args[2][chat.DELIVERY_HEADER] for c in self.transport.post.call_args_list}, {"d-2"})
         self.assertEqual([c.args[0] for c in self.sleep.await_args_list], [1.0, 3.0])
 
+    async def test_a_502_that_is_not_a_refusal_is_tried_again(self):
+        self.transport.post.side_effect = [failed("connect ECONNREFUSED"), HttpReply(502, b"<html>"), OK]
+        await self.client.post({"type": "owner_message"}, "d-2")
+        self.assertEqual(self.transport.post.call_count, 3)
+        self.assertEqual({c.args[2][chat.DELIVERY_HEADER] for c in self.transport.post.call_args_list}, {"d-2"})
+        self.assertEqual([c.args[0] for c in self.sleep.await_args_list], [1.0, 3.0])
+
     async def test_gives_up_after_the_backoff(self):
         self.transport.post.return_value = HttpReply(502, b"")
         with self.assertRaisesRegex(PluginError, "HTTP 502"):
@@ -154,12 +167,16 @@ class PluginClientTest(TmpCase):
         self.transport.post.assert_called_once()
         self.sleep.assert_not_awaited()
 
-    async def test_ok_true_is_a_success(self):
-        await self.client.post({"type": "owner_message"}, "d-6")
-        self.transport.post.assert_called_once()
+    async def test_success_bodies(self):
+        for body in (OK.body, b'{"status":"success"}', b'{"ok":true}'):
+            with self.subTest(body=body):
+                self.transport.post.reset_mock()
+                self.transport.post.return_value = HttpReply(200, body)
+                await self.client.post({"type": "owner_message"}, "d-6")
+                self.transport.post.assert_called_once()
 
-    async def test_ok_false_is_a_refusal_and_is_not_tried_again(self):
-        for reason in ("bad_signature", "stale", "unknown_lead"):
+    async def test_a_502_refusal_is_not_tried_again(self):
+        for reason in REASONS:
             with self.subTest(reason=reason):
                 self.transport.post.reset_mock()
                 self.transport.post.return_value = refused(reason)
@@ -169,17 +186,29 @@ class PluginClientTest(TmpCase):
                 self.transport.post.assert_called_once()
                 self.sleep.assert_not_awaited()
 
-    async def test_a_2xx_without_ok_true_fails_closed(self):
-        bodies = {b"": "bad_reply", b"OK": "bad_reply", b"<html></html>": "bad_reply", b"[true]": "bad_reply",
-                  b'{"status":"ok"}': "bad_reply", b'{"ok":"true"}': "bad_reply", b"\xff": "bad_reply",
-                  b'{"ok":false}': "refused", b'{"ok":false,"reason":"has space"}': "refused"}
-        for body, reason in bodies.items():
+    async def test_a_refusal_reason_is_cut_to_a_short_token(self):
+        errors = {"owner-chat refused: stale (timestamp 40 s old)": "stale",
+                  "owner-chat refused:<b>bad</b>": "refused", "owner-chat refused:": "refused",
+                  "owner-chat refused: " + "x" * 65: "refused"}
+        for error, reason in errors.items():
+            with self.subTest(error=error):
+                self.transport.post.reset_mock()
+                self.transport.post.return_value = failed(error)
+                with self.assertRaises(PluginError) as caught:
+                    await self.client.post({"type": "owner_message"}, "d-11")
+                self.assertEqual(caught.exception.reason, reason)
+                self.transport.post.assert_called_once()
+
+    async def test_a_2xx_without_a_success_body_fails_closed(self):
+        bodies = (b"", b"OK", b"<html></html>", b"[true]", b'{"status":"ok"}', b'{"ok":"true"}', b"\xff",
+                  b'{"ok":false}', b'{"status":"failed","error":"owner-chat refused: stale"}')
+        for body in bodies:
             with self.subTest(body=body):
                 self.transport.post.reset_mock()
                 self.transport.post.return_value = HttpReply(200, body)
                 with self.assertRaises(PluginError) as caught:
                     await self.client.post({"type": "owner_message"}, "d-8")
-                self.assertEqual(caught.exception.reason, reason)
+                self.assertEqual(caught.exception.reason, "bad_reply")
                 self.transport.post.assert_called_once()
                 self.sleep.assert_not_awaited()
 
@@ -223,7 +252,7 @@ class HttpTransportTest(unittest.TestCase):
         self.response = mock.create_autospec(http.client.HTTPResponse, instance=True)
         self.response.__enter__.return_value = self.response
         self.response.status = 200
-        self.response.read.return_value = b'{"ok":true}'
+        self.response.read.return_value = OK.body
         self.opener.return_value = self.response
 
     def test_returns_the_status_and_a_bounded_body(self):
@@ -232,7 +261,7 @@ class HttpTransportTest(unittest.TestCase):
         self.response.__exit__.assert_called_once()
 
     def test_a_truncated_body_is_no_response(self):
-        self.response.read.side_effect = http.client.IncompleteRead(b'{"ok":', 5)
+        self.response.read.side_effect = http.client.IncompleteRead(b'{"status":', 5)
         with self.assertRaises(OSError):
             self.transport.post("http://plugin", b"{}", {})
 
@@ -241,11 +270,19 @@ class HttpTransportTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.transport.post("http://plugin", b"{}", {})
 
-    def test_an_http_error_gives_the_status_and_is_closed(self):
-        body = mock.create_autospec(io.BufferedIOBase, instance=True)
+    def test_an_http_error_gives_the_status_and_the_body_and_is_closed(self):
+        raw = refused("stale").body + b" " * chat.MAX_REPLY_BYTES  # longer than the bound
+        body = io.BytesIO(raw)
+        self.opener.side_effect = urllib.error.HTTPError("http://plugin", 502, "Bad Gateway", {}, body)
+        self.assertEqual(self.transport.post("http://plugin", b"{}", {}),
+                         HttpReply(502, raw[:chat.MAX_REPLY_BYTES]))
+        self.assertTrue(body.closed)
+
+    def test_an_error_body_that_cannot_be_read_is_empty(self):
+        body = io.BytesIO(refused("stale").body)
+        body.close()  # read raises ValueError
         self.opener.side_effect = urllib.error.HTTPError("http://plugin", 502, "Bad Gateway", {}, body)
         self.assertEqual(self.transport.post("http://plugin", b"{}", {}), HttpReply(502, b""))
-        body.close.assert_called_once()
 
 
 class ChatCase(TmpCase):
