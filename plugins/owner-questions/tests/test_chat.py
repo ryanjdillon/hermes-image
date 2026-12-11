@@ -637,6 +637,30 @@ class DecisionQueueTest(ChatCase):
         await self.chat.deliver(queue_state("resumed", True, "oq:other", waiting=1))
         self.assertEqual(self.chat.store.queue("cos")["since"], NOW + 100)
 
+    async def test_the_card_echo_sets_since_on_the_homeserver_clock(self):
+        # Hermes's clock is 30 s ahead of the homeserver.
+        self.chat.clock = lambda: NOW + 30
+        await self.send_card(DECISION, event_id="$decision")
+        self.assertEqual(self.chat.store.queue("cos")["since"], NOW + 30)  # until the echo
+        await self.chat.note_origin(COS_ROOM, "$decision", NOW + 1)
+        self.assertEqual(ChatStore(self.store_path).queue("cos")["since"], NOW + 1)
+        await self.say_at("1", NOW + 2)  # after the card on the homeserver clock
+        self.assertEqual(self.posted()[0]["decisionId"], "oq:issue-oq")
+        await self.say_at("Status?", NOW, event_id="$early")
+        self.assertEqual(self.posted()[0]["type"], "owner_message")
+
+    async def test_an_echo_before_the_card_record_counts(self):
+        self.chat.clock = lambda: NOW + 30
+        await self.chat.note_origin(COS_ROOM, "$decision", NOW + 1)
+        await self.send_card(DECISION, event_id="$decision")
+        self.assertEqual(self.chat.store.queue("cos")["since"], NOW + 1)
+
+    async def test_an_echo_of_an_old_decision_card_changes_nothing(self):
+        await self.send_card(DECISION, event_id="$old")
+        await self.send_card(dict(DECISION, decision=dict(DECISION["decision"], id="oq:next")), event_id="$next")
+        await self.chat.note_origin(COS_ROOM, "$old", NOW - 50)
+        self.assertEqual(self.chat.store.queue("cos"), {"active": True, "decisionId": "oq:next", "since": NOW})
+
     async def test_a_bus_answer_form_keeps_its_meaning_in_answer_mode(self):
         await self.send_card(DECISION, event_id="$decision")
         await self.say("BUS-65 answer 2")
