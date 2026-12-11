@@ -170,8 +170,24 @@ before, with or without it.
   sends that whole text with that first event id.
 - Each POST is signed: `X-Owner-Chat-Signature: sha256=<hex>`, an
   HMAC-SHA256 over `<timestamp>.<raw body>`, with `X-Owner-Chat-Timestamp`
-  and `X-Owner-Chat-Delivery`. A 5xx or no response is tried 2 more times,
-  after 1 s and 3 s, under the same delivery id. A 4xx is not tried again.
+  and `X-Owner-Chat-Delivery`. The plugin reply is in the next section.
+
+### Plugin reply (contract v1.1)
+
+The Paperclip plugin can only send HTTP 200 or 502. Thus the body tells a
+success from a refusal:
+
+| Reply | Meaning | Hermes |
+| --- | --- | --- |
+| `200 {"ok":true}` | The plugin took the message. | ✅ |
+| `200 {"ok":false,"reason":"<reason>"}` | The plugin refused the message and did nothing. Reasons are for example `bad_signature`, `stale` and `unknown_lead`. | ⚠️ and `Paperclip refused your message (<reason>).` No retry. |
+| 2xx with a body that is not JSON or has no `ok` | A refusal (fail closed), reason `bad_reply`. | ⚠️, no retry. |
+| 5xx, or no response | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
+| A different 4xx | A refusal, reason `HTTP <status>`. | ⚠️, no retry. |
+
+Hermes reads at most 64 KiB of the body. Only a reason of 1 to 64
+characters from `A-Z a-z 0-9 _ . -` goes to the owner. Hermes shows a
+different reason as `refused`.
 
 ### Matrix settings for the lead rooms
 

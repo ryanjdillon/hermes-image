@@ -10,6 +10,20 @@ Each lead has one Matrix room. Two directions:
   directory with inotify, sends each message to the lead's room and deletes
   the file.
 
+The plugin reply (contract v1.1). The plugin can only send HTTP 200 or 502:
+
+- ``200 {"ok": true}``: the plugin took the message.
+- ``200 {"ok": false, "reason": "..."}``: the plugin refused the message, for
+  example ``bad_signature``, ``stale`` or ``unknown_lead``, and did nothing.
+  It is not tried again.
+- A 2xx without a JSON body with ``ok`` is a refusal too (fail closed).
+- A 5xx, or no response, is a transient failure. It is tried again, signed
+  again with a new timestamp.
+- A different 4xx is a refusal. It is not tried again.
+
+The owner gets ⚠️ and a short notice for each failure. A refusal notice gives
+the reason.
+
 No model is in the path. The module has no Matrix or Hermes imports: the
 wiring in ``matrix.py`` gives it a messenger.
 """
@@ -59,11 +73,21 @@ CARD_KINDS = {
     "request_confirmation": "Confirmation",
     "owner_question": "Owner question",
 }
+_REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+MAX_REPLY_BYTES = 64 * 1024
 _NUMBER_LIST = re.compile(r"^\s*\d{1,2}(?:\s*[, ]\s*\d{1,2})+\s*$")
 
 
 class PluginError(RuntimeError):
-    """The plugin did not take a message. The text never holds the secret."""
+    """The plugin did not take a message. The text never holds the secret.
+
+    ``reason`` is set for a refusal: the plugin did nothing, and a retry with
+    the same message does not help. It is None for a transient failure.
+    """
+
+    def __init__(self, message: str, *, reason: Optional[str] = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class InvalidMessage(ValueError):
@@ -122,28 +146,53 @@ def delivery_id(matrix_event_id: str) -> str:
     return str(uuid.uuid5(DELIVERY_NAMESPACE, matrix_event_id))
 
 
+@dataclass(frozen=True)
+class HttpReply:
+    status: int
+    body: bytes
+
+
 class HttpTransport:
-    """POST bytes with urllib. Return the HTTP status. Raise OSError when no
-    response comes."""
+    """POST bytes with urllib. Return the HTTP status and the first 64 KiB of
+    the body. Raise OSError when no response comes."""
 
     def __init__(self, timeout: float = 5.0):
         self.timeout = timeout
 
-    def post(self, url: str, body: bytes, headers: Mapping[str, str]) -> int:
+    def post(self, url: str, body: bytes, headers: Mapping[str, str]) -> HttpReply:
         request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.status
+                return HttpReply(response.status, response.read(MAX_REPLY_BYTES))
         except urllib.error.HTTPError as exc:
-            return exc.code
+            return HttpReply(exc.code, b"")
+
+
+def refusal_reason(body: bytes) -> Optional[str]:
+    """None when a 2xx body is ``{"ok": true}``. Else the reason of the refusal.
+
+    A body that is not JSON, or has no ``ok: true``, is a refusal (fail
+    closed). Only a short token from the plugin is kept, because the owner
+    sees it.
+    """
+    try:
+        reply = json.loads(body.decode("utf-8"))
+    except ValueError:
+        return "bad_reply"
+    if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+        return "bad_reply"
+    if reply["ok"]:
+        return None
+    reason = reply.get("reason")
+    return reason if isinstance(reason, str) and _REASON.fullmatch(reason) else "refused"
 
 
 class PluginClient:
     """Send signed messages to the Paperclip plugin.
 
     A 5xx or no response is tried again with backoff under the same delivery
-    id. A 4xx is not: 401 means a bad signature, and the plugin never takes it.
-    The secret is read from the file for each message, so a rotation needs no
+    id, with a new timestamp and signature. A refusal is not: a 2xx with
+    ``ok: false`` or without a JSON ``ok``, or a different 4xx. The secret is read from the file for each message, so a rotation needs no
     restart.
     """
 
@@ -184,14 +233,18 @@ class PluginClient:
                 SIGNATURE_HEADER: sign(secret, timestamp, body),
             }
             try:
-                status = await asyncio.to_thread(self.transport.post, self.url, body, headers)
+                reply = await asyncio.to_thread(self.transport.post, self.url, body, headers)
             except OSError as exc:
                 failure = f"no response ({type(exc).__name__})"
                 continue
+            status = reply.status
             if 200 <= status < 300:
-                return
+                reason = refusal_reason(reply.body)
+                if reason is None:
+                    return
+                raise PluginError(f"plugin refused the message: {reason}", reason=reason)
             if status < 500:
-                raise PluginError(f"plugin refused the message: HTTP {status}")
+                raise PluginError(f"plugin refused the message: HTTP {status}", reason=f"HTTP {status}")
             failure = f"HTTP {status}"
         raise PluginError(f"plugin did not take the message: {failure}")
 
@@ -303,6 +356,8 @@ class ChatStore:
 PENDING, DONE, FAILED, CARD_DONE = "⏳", "✅", "⚠️", "✅"
 MESSAGE_FAILED = "Paperclip did not get your message. Send it again later."
 ANSWER_FAILED = "Paperclip did not get your answer. Try again later."
+MESSAGE_REFUSED = "Paperclip refused your message ({reason})."
+ANSWER_REFUSED = "Paperclip refused your answer ({reason})."
 ALREADY_ANSWERED = "This card has an answer already. I did not send it again."
 
 
@@ -456,7 +511,7 @@ class OwnerChat:
         if request.card_event is None:
             payload = {"type": "owner_message", "lead": request.lead, "matrixEventId": event_id,
                        "text": request.text}
-            return None if await self._post(payload, event_id) else MESSAGE_FAILED
+            return await self._post(payload, event_id, MESSAGE_FAILED, MESSAGE_REFUSED)
         card = self.store.card(request.card_event) or {}
         choice, text = self._reply_answer(card, request.text)
         if choice is None and text is None:
@@ -523,25 +578,29 @@ class OwnerChat:
             payload = {"type": "answer", "issueId": card.get("issueId"),
                        "interactionId": card.get("interactionId"), "choice": choice, "text": text,
                        "matrixEventId": event_id}
-            if not await self._post(payload, event_id):
-                return ANSWER_FAILED
+            problem = await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED)
+            if problem is not None:
+                return problem
             await self.store.mark_answered(card_event, event_id)
             return None
 
-    async def _post(self, payload: dict, event_id: str) -> bool:
+    async def _post(self, payload: dict, event_id: str, failed: str, refused: str) -> Optional[str]:
+        """Return None when sent. Else the notice for the owner: ``refused``
+        with the reason for a refusal, ``failed`` for other failures."""
         if self.store.was_sent(event_id) or event_id in self._in_flight:
-            return True  # the same Matrix event again, for example after a restart
+            return None  # the same Matrix event again, for example after a restart
         self._in_flight.add(event_id)
         try:
             await self.client.post(payload, delivery_id(event_id))
         except Exception as exc:
             logger.warning("owner-chat: %s %s to %s failed: %s", payload["type"], event_id,
                            payload.get("lead") or payload.get("issueId"), exc)
-            return False
+            reason = exc.reason if isinstance(exc, PluginError) else None
+            return refused.format(reason=reason) if reason else failed
         finally:
             self._in_flight.discard(event_id)
         await self.store.record_sent(event_id)
-        return True
+        return None
 
     # Inbound ----------------------------------------------------------------
 
