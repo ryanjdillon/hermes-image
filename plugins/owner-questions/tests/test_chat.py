@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from owner_questions import chat, fmt, matrix
-from owner_questions.chat import (ChatConfig, ChatRequest, ChatStore, HttpTransport, OwnerChat, PluginClient,
-                                  PluginError, QueueInbox)
+from owner_questions.chat import (ChatConfig, ChatRequest, ChatStore, HttpReply, HttpTransport, OwnerChat,
+                                  PluginClient, PluginError, QueueInbox)
 from owner_questions.inotify import DirectoryWatcher
 from owner_questions.matrix import AdapterMessenger
 
@@ -22,6 +22,11 @@ COS_ROOM = "!cos:matrix.org"
 OTHER_ROOM = "!home:matrix.org"
 HMAC_MATERIAL = b"outbound-test-material"
 NOW = 1_765_000_000
+OK = HttpReply(200, b'{"ok":true}')
+
+
+def refused(reason):
+    return HttpReply(200, json.dumps({"ok": False, "reason": reason}).encode())
 
 CARD = {"type": "card", "lead": "cos", "issueId": "issue-1", "interactionId": "ia-1",
         "kind": "ask_user_questions", "prompt": "Start the POC?",
@@ -105,7 +110,7 @@ class PluginClientTest(TmpCase):
     def setUp(self):
         super().setUp()
         self.transport = mock.create_autospec(HttpTransport, instance=True)
-        self.transport.post.return_value = 200
+        self.transport.post.return_value = OK
         self.sleep = mock.create_autospec(asyncio.sleep)
         self.client = PluginClient(self.config.plugin_url, self.hmac_file, self.transport,
                                    clock=lambda: NOW, sleep=self.sleep)
@@ -125,24 +130,69 @@ class PluginClientTest(TmpCase):
         self.assertEqual(json.loads(body), {"type": "owner_message", "text": "hei"})
 
     async def test_5xx_is_tried_again_under_the_same_delivery(self):
-        self.transport.post.side_effect = [503, OSError("reset"), 200]
+        self.transport.post.side_effect = [HttpReply(503, b""), OSError("reset"), OK]
         await self.client.post({"type": "owner_message"}, "d-2")
         self.assertEqual(self.transport.post.call_count, 3)
         self.assertEqual({c.args[2][chat.DELIVERY_HEADER] for c in self.transport.post.call_args_list}, {"d-2"})
         self.assertEqual([c.args[0] for c in self.sleep.await_args_list], [1.0, 3.0])
 
     async def test_gives_up_after_the_backoff(self):
-        self.transport.post.return_value = 502
+        self.transport.post.return_value = HttpReply(502, b"")
         with self.assertRaisesRegex(PluginError, "HTTP 502"):
             await self.client.post({"type": "owner_message"}, "d-3")
         self.assertEqual(self.transport.post.call_count, 3)
 
     async def test_401_is_not_tried_again(self):
-        self.transport.post.return_value = 401
-        with self.assertRaisesRegex(PluginError, "401"):
+        self.transport.post.return_value = HttpReply(401, b"")
+        with self.assertRaisesRegex(PluginError, "401") as caught:
             await self.client.post({"type": "owner_message"}, "d-4")
+        self.assertEqual(caught.exception.reason, "HTTP 401")
         self.transport.post.assert_called_once()
         self.sleep.assert_not_awaited()
+
+    async def test_ok_true_is_a_success(self):
+        await self.client.post({"type": "owner_message"}, "d-6")
+        self.transport.post.assert_called_once()
+
+    async def test_ok_false_is_a_refusal_and_is_not_tried_again(self):
+        for reason in ("bad_signature", "stale", "unknown_lead"):
+            with self.subTest(reason=reason):
+                self.transport.post.reset_mock()
+                self.transport.post.return_value = refused(reason)
+                with self.assertRaisesRegex(PluginError, reason) as caught:
+                    await self.client.post({"type": "owner_message"}, "d-7")
+                self.assertEqual(caught.exception.reason, reason)
+                self.transport.post.assert_called_once()
+                self.sleep.assert_not_awaited()
+
+    async def test_a_2xx_without_ok_true_fails_closed(self):
+        bodies = {b"": "bad_reply", b"OK": "bad_reply", b"<html></html>": "bad_reply", b"[true]": "bad_reply",
+                  b'{"status":"ok"}': "bad_reply", b'{"ok":"true"}': "bad_reply", b"\xff": "bad_reply",
+                  b'{"ok":false}': "refused", b'{"ok":false,"reason":"has space"}': "refused"}
+        for body, reason in bodies.items():
+            with self.subTest(body=body):
+                self.transport.post.reset_mock()
+                self.transport.post.return_value = HttpReply(200, body)
+                with self.assertRaises(PluginError) as caught:
+                    await self.client.post({"type": "owner_message"}, "d-8")
+                self.assertEqual(caught.exception.reason, reason)
+                self.transport.post.assert_called_once()
+                self.sleep.assert_not_awaited()
+
+    async def test_502_then_success_is_signed_again_with_a_new_timestamp(self):
+        self.transport.post.side_effect = [HttpReply(502, b""), OK]
+        client = PluginClient(self.config.plugin_url, self.hmac_file, self.transport,
+                              clock=iter([NOW, NOW + 4]).__next__, sleep=self.sleep)
+        await client.post({"type": "owner_message", "text": "hei"}, "d-9")
+        (_, body, first), (_, again, second) = [c.args for c in self.transport.post.call_args_list]
+        self.assertEqual(body, again)
+        self.assertEqual([first[chat.TIMESTAMP_HEADER], second[chat.TIMESTAMP_HEADER]], [str(NOW), str(NOW + 4)])
+        self.assertEqual(first[chat.DELIVERY_HEADER], second[chat.DELIVERY_HEADER])
+        for headers in (first, second):
+            timestamp = headers[chat.TIMESTAMP_HEADER]
+            expected = hmac.new(HMAC_MATERIAL, f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+            self.assertEqual(headers[chat.SIGNATURE_HEADER], f"sha256={expected}")
+        self.assertNotEqual(first[chat.SIGNATURE_HEADER], second[chat.SIGNATURE_HEADER])
 
     async def test_no_secret_sends_nothing(self):
         self.hmac_file.write_text("")
@@ -238,6 +288,15 @@ class OutboundTest(ChatCase):
         self.client.post.side_effect = None
         self.assertTrue(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
 
+    async def test_refusal_tells_the_owner_the_reason(self):
+        self.client.post.side_effect = PluginError("plugin refused the message: stale", reason="stale")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        self.assertEqual(self.reactions("$m1"), ["⏳", "⚠️"])
+        self.messenger.send_text.assert_awaited_once_with(
+            COS_ROOM, "Paperclip refused your message (stale).", thread_id=None, reply_to="$m1")
+        self.client.post.assert_awaited_once()
+
     async def test_relay_never_raises(self):
         self.messenger.react.side_effect = RuntimeError("Matrix down")
         self.client.post.side_effect = RuntimeError("bug")
@@ -315,6 +374,16 @@ class OutboundTest(ChatCase):
             COS_ROOM, chat.ANSWER_FAILED, thread_id=None, reply_to=card)
         self.client.post.side_effect = None
         self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap2"))
+
+    async def test_refused_tap_tells_the_owner_the_reason(self):
+        card = await self.send_card()
+        self.client.post.side_effect = PluginError("plugin refused the message: unknown_lead",
+                                                   reason="unknown_lead")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap"))
+        self.messenger.send_text.assert_awaited_once_with(
+            COS_ROOM, "Paperclip refused your answer (unknown_lead).", thread_id=None, reply_to=card)
+        self.assertIsNone(self.chat.store.card(card)["answered"])
 
     async def test_reply_with_a_number_is_a_choice(self):
         card = await self.send_card()
