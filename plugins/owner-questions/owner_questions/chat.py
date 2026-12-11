@@ -10,15 +10,17 @@ Each lead has one Matrix room. Two directions:
   directory with inotify, sends each message to the lead's room and deletes
   the file.
 
-The plugin reply (contract v1.1). The plugin can only send HTTP 200 or 502:
+The reply (contract v1.2). The Paperclip host writes the whole webhook
+reply, not the plugin:
 
-- ``200 {"ok": true}``: the plugin took the message.
-- ``200 {"ok": false, "reason": "..."}``: the plugin refused the message, for
-  example ``bad_signature``, ``stale`` or ``unknown_lead``, and did nothing.
-  It is not tried again.
-- A 2xx without a JSON body with ``ok`` is a refusal too (fail closed).
-- A 5xx, or no response, is a transient failure. It is tried again, signed
-  again with a new timestamp.
+- ``2xx {"status": "success"}`` (or ``{"ok": true}``): the plugin took the
+  message. A 2xx with a different body, or with no JSON body, is a refusal
+  (fail closed), reason ``bad_reply``.
+- ``502 {"status": "failed", "error": "owner-chat refused: <reason>"}``: the
+  plugin refused the message, for example ``bad_signature``, ``stale`` or
+  ``unknown_lead``, and did nothing. It is not tried again.
+- A different 5xx, a 502 with a different error, or no response, is a
+  transient failure. It is tried again, signed again with a new timestamp.
 - A different 4xx is a refusal. It is not tried again.
 
 The owner gets ⚠️ and a short notice for each failure. A refusal notice gives
@@ -75,6 +77,7 @@ CARD_KINDS = {
     "owner_question": "Owner question",
 }
 _REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+REFUSED_PREFIX = "owner-chat refused:"
 MAX_REPLY_BYTES = 64 * 1024
 _NUMBER_LIST = re.compile(r"^\s*\d{1,2}(?:\s*[, ]\s*\d{1,2})+\s*$")
 
@@ -169,38 +172,59 @@ class HttpTransport:
                 return HttpReply(response.status, response.read(MAX_REPLY_BYTES))
         except urllib.error.HTTPError as exc:
             try:
-                return HttpReply(exc.code, b"")
+                return HttpReply(exc.code, _read_error_body(exc))
             finally:
                 exc.close()
         except http.client.HTTPException as exc:
             raise ConnectionError(f"bad HTTP response ({type(exc).__name__})") from exc
 
 
-def refusal_reason(body: bytes) -> Optional[str]:
-    """None when a 2xx body is ``{"ok": true}``. Else the reason of the refusal.
+def _read_error_body(exc: urllib.error.HTTPError) -> bytes:
+    """The first 64 KiB of an error body, or b"" when it cannot be read. An
+    empty 5xx body is tried again."""
+    try:
+        return exc.read(MAX_REPLY_BYTES) or b""
+    except (OSError, http.client.HTTPException, ValueError):
+        return b""
 
-    A body that is not JSON, or has no ``ok: true``, is a refusal (fail
-    closed). Only a short token from the plugin is kept, because the owner
-    sees it.
-    """
+
+def _json_object(body: bytes) -> Optional[dict[str, Any]]:
     try:
         reply = json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError):  # RecursionError: JSON nested too deep
-        return "bad_reply"
-    if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
-        return "bad_reply"
-    if reply["ok"]:
         return None
-    reason = reply.get("reason")
-    return reason if isinstance(reason, str) and _REASON.fullmatch(reason) else "refused"
+    return reply if isinstance(reply, dict) else None
+
+
+def is_success(body: bytes) -> bool:
+    """True when a 2xx body is ``{"status": "success"}`` or ``{"ok": true}``.
+    Any other body is a refusal (fail closed)."""
+    reply = _json_object(body)
+    return reply is not None and (reply.get("status") == "success" or reply.get("ok") is True)
+
+
+def refusal_reason(body: bytes) -> Optional[str]:
+    """The reason of a 502 refusal, or None for a different 502 (tried again).
+
+    A refusal has a JSON ``error`` that starts with ``owner-chat refused:``.
+    Only a short token is kept, because the owner sees it. A different
+    token is ``refused``.
+    """
+    reply = _json_object(body)
+    error = reply.get("error") if reply is not None else None
+    if not isinstance(error, str) or not error.startswith(REFUSED_PREFIX):
+        return None
+    words = error[len(REFUSED_PREFIX):].split()
+    return words[0] if words and _REASON.fullmatch(words[0]) else "refused"
 
 
 class PluginClient:
     """Send signed messages to the Paperclip plugin.
 
     A 5xx or no response is tried again with backoff under the same delivery
-    id, with a new timestamp and signature. A refusal is not: a 2xx with
-    ``ok: false`` or without a JSON ``ok``, or a different 4xx. The secret
+    id, with a new timestamp and signature. A refusal is not: a 502 with an
+    ``owner-chat refused:`` error, a 2xx without a success body, or a
+    different 4xx. The secret
     is read from the file for each message, so a rotation needs no restart.
     """
 
@@ -247,9 +271,11 @@ class PluginClient:
                 continue
             status = reply.status
             if 200 <= status < 300:
-                reason = refusal_reason(reply.body)
-                if reason is None:
+                if is_success(reply.body):
                     return
+                raise PluginError("plugin refused the message: bad_reply", reason="bad_reply")
+            reason = refusal_reason(reply.body) if status == 502 else None
+            if reason is not None:
                 raise PluginError(f"plugin refused the message: {reason}", reason=reason)
             if status < 500:
                 raise PluginError(f"plugin refused the message: HTTP {status}", reason=f"HTTP {status}")

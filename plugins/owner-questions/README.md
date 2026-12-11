@@ -172,21 +172,26 @@ before, with or without it.
   HMAC-SHA256 over `<timestamp>.<raw body>`, with `X-Owner-Chat-Timestamp`
   and `X-Owner-Chat-Delivery`. The plugin reply is in the next section.
 
-### Plugin reply (contract v1.1)
+### Plugin reply (contract v1.2)
 
-The Paperclip plugin can only send HTTP 200 or 502. Thus the body tells a
-success from a refusal:
+The Paperclip host writes the whole webhook reply, not the plugin
+(`server/src/routes/plugins.ts` in Paperclip v2026.1117.0). A plugin that
+throws gives a 502 with the thrown message in `error`. Thus a refusal is a
+502 with an `error` that starts with `owner-chat refused:`.
 
 | Reply | Meaning | Hermes |
 | --- | --- | --- |
-| `200 {"ok":true}` | The plugin took the message. | ✅ |
-| `200 {"ok":false,"reason":"<reason>"}` | The plugin refused the message and did nothing. Reasons are for example `bad_signature`, `stale` and `unknown_lead`. | ⚠️ and `Paperclip refused your message (<reason>).` No retry. |
-| 2xx with a body that is not JSON or has no `ok` | A refusal (fail closed), reason `bad_reply`. | ⚠️, no retry. |
-| 5xx, or no full response (for example a truncated body) | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
+| `200 {"deliveryId":"…","status":"success"}` | The plugin took the message. `{"ok":true}` is also a success. | ✅ |
+| 2xx with a different body, or a body that is not JSON | A refusal (fail closed), reason `bad_reply`. | ⚠️, no retry. |
+| `502 {"deliveryId":"…","status":"failed","error":"owner-chat refused: <reason>"}` | The plugin refused the message and did nothing. | ⚠️ and `Paperclip refused your message (<reason>).` No retry. |
+| A different 5xx, a 502 with a different `error`, or no full response (for example a truncated body) | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
 | A different 4xx | A refusal, reason `HTTP <status>`. | ⚠️, no retry. |
 
-Hermes reads at most 64 KiB of the body. Only a reason of 1 to 64
-characters from `A-Z a-z 0-9 _ . -` goes to the owner. Hermes shows a
+The plugin reasons are `bad_signature`, `missing_headers`, `stale`,
+`invalid`, `unknown_lead`, `not_found`, `not_for_owner`, `bad_choice` and
+`not_configured`. Hermes reads at most 64 KiB of the body, also of an error
+body. The reason is the first word after the colon. Only a reason of 1 to
+64 characters from `A-Z a-z 0-9 _ . -` goes to the owner. Hermes shows a
 different reason as `refused`.
 
 ### Matrix settings for the lead rooms
