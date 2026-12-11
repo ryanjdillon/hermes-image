@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import hashlib
 import hmac
 import http.client
@@ -296,7 +297,7 @@ class ChatCase(TmpCase):
 
     def make_chat(self):
         return OwnerChat(config=self.config, owner_matrix_user=OWNER, messenger=self.messenger,
-                         client=self.client, store=ChatStore(self.store_path))
+                         client=self.client, store=ChatStore(self.store_path), clock=lambda: NOW)
 
     def posted(self, index=-1):
         call = self.client.post.await_args_list[index]
@@ -595,7 +596,8 @@ class DecisionQueueTest(ChatCase):
             "Context: The bench test passed.", "",
             "Reply with a number, or with your own words. Send `pause` to chat."]))
         self.assertEqual([c.args[2] for c in self.messenger.react.await_args_list], list(fmt.KEYCAPS[:2]))
-        self.assertEqual(ChatStore(self.store_path).queue("cos"), {"active": True, "decisionId": "oq:issue-oq"})
+        self.assertEqual(ChatStore(self.store_path).queue("cos"),
+                         {"active": True, "decisionId": "oq:issue-oq", "since": NOW})
 
     async def test_a_multi_decision_asks_for_numbers_and_gets_no_keycaps(self):
         multi = dict(DECISION, multi=True, decision=dict(DECISION["decision"], other=False, context=None))
@@ -612,8 +614,48 @@ class DecisionQueueTest(ChatCase):
                                    "interactionId": None, "choice": None, "text": "  1, 3 ",
                                    "matrixEventId": "$m1"})
         self.assertEqual(delivery, chat.delivery_id("$m1"))
-        await self.say("BUS-65 answer 2", event_id="$m2")  # also a BUS form: the room is the queue
-        self.assertEqual(self.posted()[0]["text"], "BUS-65 answer 2")
+
+    async def say_at(self, text, sent_at, event_id="$m1", reply_to=None):
+        self.assertTrue(self.chat.take(COS_ROOM, OWNER, text, event_id, reply_to=reply_to, sent_at=sent_at))
+        await self.chat.wait_idle()
+
+    async def test_a_message_sent_before_the_decision_came_is_chat(self):
+        # The owner typed while the plugin was sending the card: the message
+        # came to Hermes after the card, but Matrix says it was sent before.
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say_at("What is the status?", NOW - 2, event_id="$early")
+        self.assertEqual(self.posted()[0], {"type": "owner_message", "lead": "cos", "matrixEventId": "$early",
+                                            "text": "What is the status?"})
+        await self.say_at("1", NOW, event_id="$late")
+        self.assertEqual(self.posted()[0]["decisionId"], "oq:issue-oq")
+
+    async def test_the_same_decision_keeps_its_time(self):
+        await self.send_card(DECISION, event_id="$decision")
+        self.chat.clock = lambda: NOW + 100
+        await self.chat.deliver(queue_state("resumed", True, "oq:issue-oq", waiting=1))
+        self.assertEqual(self.chat.store.queue("cos")["since"], NOW)
+        await self.chat.deliver(queue_state("resumed", True, "oq:other", waiting=1))
+        self.assertEqual(self.chat.store.queue("cos")["since"], NOW + 100)
+
+    async def test_a_bus_answer_form_keeps_its_meaning_in_answer_mode(self):
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say("BUS-65 answer 2")
+        self.client.post.assert_not_awaited()
+        self.assertIn("owner-questions room", self.messenger.send_text.await_args.args[1])
+
+    async def test_a_reply_to_an_older_card_answers_that_card(self):
+        older = await self.send_card(CARD, event_id="$older")
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say_at("2", NOW + 1, reply_to=older)
+        self.assertEqual(self.posted()[0], {"type": "answer", "issueId": "issue-1", "interactionId": "ia-1",
+                                            "choice": {"index": 2, "label": "No"}, "text": None,
+                                            "matrixEventId": "$m1"})
+
+    async def test_a_reply_to_the_decision_card_answers_the_decision(self):
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say_at("Wait for the bench data", NOW + 1, reply_to="$decision")
+        self.assertEqual(self.posted()[0]["decisionId"], "oq:issue-oq")
+        self.assertEqual(self.posted()[0]["text"], "Wait for the bench data")
 
     async def test_a_bad_answer_gets_the_hint_and_the_queue_waits(self):
         await self.send_card(DECISION, event_id="$decision")
@@ -703,10 +745,10 @@ class DecisionQueueTest(ChatCase):
 
     async def test_the_queue_mode_survives_a_restart_and_an_old_file_loads(self):
         await self.chat.deliver(queue_state("started", True, "oq:1", waiting=1))
-        self.assertEqual(ChatStore(self.store_path).queue("cos"), {"active": True, "decisionId": "oq:1"})
+        self.assertEqual(ChatStore(self.store_path).queue("cos"), {"active": True, "decisionId": "oq:1", "since": NOW})
         old = self.tmp / "old.json"
         old.write_text(json.dumps({"version": 1, "cards": {}, "sent": []}))
-        self.assertEqual(ChatStore(old).queue("cos"), {"active": False, "decisionId": None})
+        self.assertEqual(ChatStore(old).queue("cos"), {"active": False, "decisionId": None, "since": None})
 
 
 class StoreTest(TmpCase):
@@ -853,13 +895,24 @@ class DispatchTest(TmpCase):
         super().setUp()
         self.chat = mock.create_autospec(OwnerChat, instance=True)
         self.chat.config = self.config
+        self.chat.origin.return_value = None
+
+    async def test_the_matrix_send_time_goes_with_the_message(self):
+        self.chat.origin.return_value = 1_765_000_123.0
+        await chat.dispatch(self.chat, message("1"))
+        self.assertEqual(self.chat.take.call_args.kwargs["sent_at"], 1_765_000_123.0)
+        self.chat.origin.return_value = None
+        event = message("1")
+        event.timestamp = datetime.datetime.fromtimestamp(NOW, tz=datetime.timezone.utc)
+        await chat.dispatch(self.chat, event)
+        self.assertEqual(self.chat.take.call_args.kwargs["sent_at"], NOW)
 
     async def test_each_lead_room_message_is_skipped(self):
         for user, text in ((OWNER, "Status?"), (OTHER, "Hi bot"), (OWNER, "")):
             with self.subTest(user=user, text=text):
                 result = await chat.dispatch(self.chat, message(text, user=user, reply_to="$x"))
                 self.assertEqual(result, {"action": "skip", "reason": "owner-chat"})
-        self.chat.take.assert_called_with(COS_ROOM, OWNER, "", "$m", reply_to="$x", thread_id=None)
+        self.chat.take.assert_called_with(COS_ROOM, OWNER, "", "$m", reply_to="$x", thread_id=None, sent_at=None)
 
     async def test_other_messages_go_to_the_agent(self):
         self.assertIsNone(await chat.dispatch(self.chat, message("hello", room=OTHER_ROOM)))
@@ -909,6 +962,17 @@ class WireChatTest(TmpCase):
         await matrix._chat_inbox.wait()
         self.assertEqual(list(self.queue.iterdir()), [])
         self.adapter.send.assert_awaited_once()
+
+    async def test_wire_keeps_the_matrix_send_time_of_lead_room_messages(self):
+        matrix.wire_chat(self.client, self.adapter, self.env, self.tmp, "m.reaction", message_type="m.room.message")
+        calls = {c.args[0]: c for c in self.client.add_event_handler.call_args_list}
+        self.assertTrue(calls["m.room.message"].kwargs["wait_sync"])
+        on_message = calls["m.room.message"].args[1]
+        await on_message(SimpleNamespace(room_id=COS_ROOM, event_id="$m", timestamp=1_765_000_000_500))
+        await on_message(SimpleNamespace(room_id=OTHER_ROOM, event_id="$o", timestamp=1_765_000_000_500))
+        self.assertEqual(matrix.chat().origin("$m"), 1_765_000_000.5)
+        self.assertIsNone(matrix.chat().origin("$o"))
+        await on_message(object())  # no fields: nothing kept, nothing raised
 
     async def test_reaction_handler_never_raises(self):
         self.wire()

@@ -89,6 +89,11 @@ def _reaction_event_type() -> Any:
     return EventType.REACTION
 
 
+def _message_event_type() -> Any:
+    from mautrix.types import EventType
+    return EventType.ROOM_MESSAGE
+
+
 def _linear_authorization() -> str:
     """The key from OWNER_QUESTIONS_LINEAR_KEY, else from the Linear MCP header.
 
@@ -171,7 +176,8 @@ def wire(client: Any, adapter: Any) -> None:
     except Exception as exc:
         logger.error("owner-questions: not started: %s", exc, exc_info=True)
     try:
-        wire_chat(client, adapter, os.environ, _hermes_home() / STATE_DIR_NAME, _reaction_event_type())
+        wire_chat(client, adapter, os.environ, _hermes_home() / STATE_DIR_NAME, _reaction_event_type(),
+                  message_type=_message_event_type())
     except Exception as exc:
         logger.error("owner-chat: not started: %s", exc, exc_info=True)
 
@@ -217,10 +223,13 @@ def _wire(client: Any, adapter: Any) -> None:
     logger.info("owner-questions: wired; state %s", _state_dir / "state.json")
 
 
-def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_type: Any) -> None:
+def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_type: Any, *,
+              message_type: Any = None) -> None:
     """Start the owner chat (DIL-1150) when OWNER_CHAT_LEAD_ROOMS is set.
 
-    Add a reaction handler for card taps, drain the queue (the files that came
+    Add a handler that keeps the Matrix send time of each lead-room message
+    (the decision queue compares it with the time of the current decision),
+    a reaction handler for card taps, drain the queue (the files that came
     while Hermes was down or Matrix failed) and watch the queue with inotify.
     """
     global _chat, _chat_messenger, _chat_inbox, _chat_watcher
@@ -254,6 +263,18 @@ def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_typ
         except Exception as exc:
             logger.warning("owner-chat: reaction failed: %s", exc)
 
+    async def on_message(event: Any) -> None:
+        try:
+            origin = owner_chat.matrix_seconds(getattr(event, "timestamp", None))
+            if origin is not None:
+                chat_service.note_origin(str(getattr(event, "room_id", "") or ""),
+                                         str(getattr(event, "event_id", "") or ""), origin)
+        except Exception as exc:
+            logger.warning("owner-chat: message time failed: %s", exc)
+
+    if message_type is not None:
+        # wait_sync=True: a dict write, done before the gateway sees the message.
+        client.add_event_handler(message_type, on_message, wait_sync=True)
     client.add_event_handler(reaction_type, on_reaction, wait_sync=False)
     loop = asyncio.get_running_loop()
     if _chat_watcher is None:
