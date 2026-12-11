@@ -41,7 +41,11 @@ class AdapterMessenger:
         return getattr(result, "message_id", None) if getattr(result, "success", False) else None
 
     async def react(self, room_id, event_id, key):
-        await self.adapter._send_reaction(room_id, event_id, key)
+        """Return the reaction event id, or None."""
+        return await self.adapter._send_reaction(room_id, event_id, key)
+
+    async def unreact(self, room_id, reaction_event_id):
+        await self.adapter.redact_message(room_id, reaction_event_id)
 
 
 _service: Optional[OwnerQuestions] = None
