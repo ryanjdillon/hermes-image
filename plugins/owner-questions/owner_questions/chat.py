@@ -16,7 +16,10 @@ marker, and tells Hermes each change of the queue with ``queue_state``.
 While the room's queue is active, every owner message in the room is the
 answer to the current decision: Hermes sends ``answer`` with the decision id
 and the raw text, and the plugin parses it. ``pause`` sends ``queue_pause``
-and makes the room chat again; ``decide`` sends ``queue_resume``.
+and makes the room chat again; ``decide`` sends ``queue_resume``. Three
+kinds of message keep their meaning in answer mode: a reply to an older
+card, a ``BUS-n answer`` form, and a message that the owner sent (Matrix
+``origin_server_ts``) before the current decision card came.
 
 The reply (contract v1.2). The Paperclip host writes the whole webhook
 reply, not the plugin:
@@ -68,7 +71,7 @@ SECRET_FILE_ENV = "OWNER_CHAT_SECRET_FILE"
 QUEUE_DIR_ENV = "OWNER_CHAT_QUEUE_DIR"
 DEFAULT_PLUGIN_URL = (
     "http://paperclip.paperclip.svc.cluster.local:3100"
-    "/api/plugins/ryanjdillon.paperclip-linear-matrix/webhooks/owner-chat")
+    "/api/plugins/ryanjdillon.paperclip-matrix/webhooks/owner-chat")
 DEFAULT_SECRET_FILE = "/run/owner-chat-secret/outbound"
 DEFAULT_QUEUE_DIR = "/run/owner-chat/queue"
 
@@ -92,6 +95,7 @@ _NUMBER_LIST = re.compile(r"^\s*\d{1,2}(?:\s*[, ]\s*\d{1,2})+\s*$")
 _COMMAND = re.compile(r"^\s*(pause|decide)\s*[.!]?\s*$", re.IGNORECASE)
 COMMANDS = {"pause": "queue_pause", "decide": "queue_resume"}
 QUEUE_EVENTS = ("started", "resumed", "paused", "waiting", "done", "empty")
+MAX_ORIGINS = 1000
 
 
 class PluginError(RuntimeError):
@@ -380,15 +384,25 @@ class ChatStore:
         return max(found, key=lambda item: item[1].get("at") or 0) if found else None
 
     def queue(self, lead: str) -> dict[str, Any]:
-        """The decision queue of a lead room as the plugin last said: active, and the decision id."""
+        """The decision queue of a lead room as the plugin last said: active,
+        the decision id, and ``since``, when the current decision came (unix s)."""
         queue = self._data["queues"].get(lead)
         if not isinstance(queue, dict):
-            return {"active": False, "decisionId": None}
-        return {"active": bool(queue.get("active")), "decisionId": queue.get("decisionId")}
+            return {"active": False, "decisionId": None, "since": None}
+        since = queue.get("since")
+        return {"active": bool(queue.get("active")), "decisionId": queue.get("decisionId"),
+                "since": float(since) if isinstance(since, (int, float)) else None}
 
-    async def set_queue(self, lead: str, active: bool, decision_id: Optional[str]) -> None:
+    async def set_queue(self, lead: str, active: bool, decision_id: Optional[str], since: float) -> None:
+        """Set the mode. ``since`` counts only for a new current decision: the
+        same decision keeps the time it first came."""
         current = self.queue(lead)
-        wanted = {"active": active, "decisionId": decision_id if active else None}
+        if not active:
+            wanted = {"active": False, "decisionId": None, "since": None}
+        elif current["active"] and current["decisionId"] == decision_id and current["since"] is not None:
+            wanted = current
+        else:
+            wanted = {"active": True, "decisionId": decision_id, "since": since}
         if current == wanted and lead in self._data["queues"]:
             return
         self._data["queues"][lead] = wanted
@@ -534,13 +548,16 @@ class OwnerChat:
 
     def __init__(
         self, *, config: ChatConfig, owner_matrix_user: str, messenger: ChatMessenger,
-        client: PluginClient, store: ChatStore,
+        client: PluginClient, store: ChatStore, clock: Callable[[], float] = time.time,
     ):
         self.config = config
         self.owner = owner_matrix_user
         self.messenger = messenger
         self.client = client
         self.store = store
+        self.clock = clock
+        # Matrix origin_server_ts (unix s) of recent room messages, by event id.
+        self._origin: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
         self._card_locks: dict[str, asyncio.Lock] = {}
         self._in_flight: set[str] = set()
@@ -564,11 +581,25 @@ class OwnerChat:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
+    # Message times ----------------------------------------------------------
+
+    def note_origin(self, room_id: str, event_id: str, origin_ts: float) -> None:
+        """Keep the Matrix send time of a message in a lead room. The gateway
+        event has no ``origin_server_ts``; the Matrix wiring gives it here."""
+        if not event_id or self.config.lead_for_room(room_id) is None:
+            return
+        self._origin[event_id] = origin_ts
+        while len(self._origin) > MAX_ORIGINS:
+            del self._origin[next(iter(self._origin))]
+
+    def origin(self, event_id: str) -> Optional[float]:
+        return self._origin.get(event_id)
+
     # Outbound: owner text -------------------------------------------------
 
     def take(
         self, room_id: str, sender: str, text: str, event_id: str, *, reply_to: Optional[str] = None,
-        thread_id: Optional[str] = None,
+        thread_id: Optional[str] = None, sent_at: Optional[float] = None,
     ) -> bool:
         """Take a message before the gateway. Return True for each message in a
         lead room: the hook then skips it, so the agent never sees it.
@@ -583,7 +614,7 @@ class OwnerChat:
             logger.info("owner-chat: dropped a message from %s in the %s room", sender, lead)
             return True
         try:
-            request = self.match(room_id, sender, text, reply_to=reply_to, thread_id=thread_id)
+            request = self.match(room_id, sender, text, reply_to=reply_to, thread_id=thread_id, sent_at=sent_at)
         except Exception as exc:
             logger.warning("owner-chat: match failed for %s: %s", event_id, exc)
             self.spawn(self._notice(room_id, event_id, "I could not read your message. It did not go to the lead."))
@@ -600,13 +631,16 @@ class OwnerChat:
 
     def match(
         self, room_id: str, sender: str, text: str, *, reply_to: Optional[str] = None,
-        thread_id: Optional[str] = None,
+        thread_id: Optional[str] = None, sent_at: Optional[float] = None,
     ) -> Optional[ChatRequest]:
         """Owner text in a lead room, or None for a message that is not for a lead.
 
-        A ``BUS-n answer`` form is not for a lead. ``pause`` and ``decide``
-        are queue commands. While the room's decision queue is active, every
-        other message answers the current decision.
+        In this order: ``pause`` and ``decide`` are queue commands. A
+        ``BUS-n answer`` form is not for a lead. A reply to a card answers
+        that card; a reply to the current decision card answers the
+        decision. While the room's decision queue is active, every other
+        message answers the current decision, when the owner sent it
+        (``sent_at``) after the decision came; an earlier message is chat.
         """
         if sender != self.owner or not text or not text.strip():
             return None
@@ -616,15 +650,18 @@ class OwnerChat:
         command = _COMMAND.match(text)
         if command:
             return ChatRequest(lead, text, command=COMMANDS[command.group(1).lower()])
-        queue = self.store.queue(lead)
-        if queue["active"] and queue["decisionId"]:
-            return ChatRequest(lead, text, decision_id=queue["decisionId"])
         if fmt.parse_typed(text) is not None:
             return None
+        queue = self.store.queue(lead)
+        current = queue["decisionId"] if queue["active"] else None
         for related in (reply_to, thread_id):
             card = self.store.card(related) if related else None
             if card and card.get("room_id") == room_id:
+                if current and card.get("decisionId") == current:
+                    return ChatRequest(lead, text, decision_id=current)
                 return ChatRequest(lead, text, card_event=related)
+        if current and (sent_at is None or queue["since"] is None or sent_at >= queue["since"]):
+            return ChatRequest(lead, text, decision_id=current)
         return ChatRequest(lead, text)
 
     async def relay(self, request: ChatRequest, room_id: str, event_id: str) -> bool:
@@ -650,7 +687,7 @@ class OwnerChat:
             problem = await self._post(payload, event_id, MESSAGE_FAILED, MESSAGE_REFUSED,
                                        reasons={"no_queue": NO_QUEUE})
             if problem is None and request.command == "queue_pause":
-                await self.store.set_queue(request.lead, False, None)  # chat at once; queue_state follows
+                await self.store.set_queue(request.lead, False, None, self.clock())  # chat at once
             return problem
         if request.decision_id is not None:
             return await self._answer_decision(request, event_id)
@@ -828,8 +865,8 @@ class OwnerChat:
             return False
         await self.store.record_card(event_id, card)
         if decision is not None:
-            # The current decision: each owner message in the room answers it now.
-            await self.store.set_queue(message["lead"], True, decision["id"])
+            # The current decision: each owner message sent from now on answers it.
+            await self.store.set_queue(message["lead"], True, decision["id"], self.clock())
         if not card["multi"]:
             for key in fmt.KEYCAPS[: len(options)]:
                 await self._react(room_id, event_id, key)
@@ -845,7 +882,7 @@ class OwnerChat:
                 or not all(isinstance(message.get(k, 0), int) and message.get(k, 0) >= 0
                            for k in ("waiting", "decided"))):
             raise InvalidMessage("queue_state with bad fields")
-        await self.store.set_queue(message["lead"], active, decision_id)
+        await self.store.set_queue(message["lead"], active, decision_id, self.clock())
         notice = queue_notice(message)
         return notice is None or bool(await self._send(room_id, notice))
 
@@ -991,6 +1028,27 @@ class QueueInbox:
 # The gateway hook ----------------------------------------------------------
 
 
+def matrix_seconds(value: Any) -> Optional[float]:
+    """A Matrix ``origin_server_ts`` (ms) in unix seconds; None when missing."""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    return ts / 1000.0 if ts > 10_000_000_000 else ts
+
+
+def _event_seconds(value: Any) -> Optional[float]:
+    """The gateway event time: a fallback when the Matrix send time is unknown."""
+    if hasattr(value, "timestamp") and callable(value.timestamp):
+        try:
+            return float(value.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return matrix_seconds(value)
+
+
 async def dispatch(chat: Optional[OwnerChat], event: Any) -> Optional[dict]:
     """The pre_gateway_dispatch part of the chat. Never raises.
 
@@ -1015,11 +1073,13 @@ async def dispatch(chat: Optional[OwnerChat], event: Any) -> Optional[dict]:
         logger.warning("owner-chat: room check failed: %s", exc)
         return None
     try:
+        message_id = str(getattr(event, "message_id", "") or "")
         chat.take(
             room_id, str(getattr(source, "user_id", "") or ""), str(getattr(event, "text", "") or ""),
-            str(getattr(event, "message_id", "") or ""),
+            message_id,
             reply_to=getattr(event, "reply_to_message_id", None) or None,
-            thread_id=getattr(source, "thread_id", None) or None)
+            thread_id=getattr(source, "thread_id", None) or None,
+            sent_at=chat.origin(message_id) or _event_seconds(getattr(event, "timestamp", None)))
     except Exception as exc:
         logger.warning("owner-chat: take failed in %s: %s", room_id, exc)
     return {"action": "skip", "reason": "owner-chat"}

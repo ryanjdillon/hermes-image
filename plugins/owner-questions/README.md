@@ -199,16 +199,29 @@ different reason as `refused`.
 
 The plugin can send the owner's decisions to a lead room one at a time
 (DIL-1158; the plugin's README has the queue rules). Hermes keeps the mode
-of each room's queue in `chat.json` (`queues`): active or not, and the
-current decision id. A decision card makes the queue active with its
-decision. A `queue_state` sets the mode as the plugin says.
+of each room's queue in `chat.json` (`queues`): active or not, the current
+decision id, and `since`, the time when that decision came. A decision card
+makes the queue active with its decision. A `queue_state` sets the mode as
+the plugin says. The same decision keeps its first `since`.
 
-While the room's queue is active, every owner message in the room answers
-the current decision. Hermes sends it as
+While the room's queue is active, an owner message in the room answers the
+current decision. Hermes sends it as
 `{"type":"answer","decisionId","issueId","interactionId","choice":null,"text","matrixEventId"}`,
 with the raw text. The plugin parses it: `1` or `1, 3` are options, other
-text is the owner's own words. A reply to a card and a `BUS-n answer` form
-are answers too while the queue is active.
+text is the owner's own words. These messages keep their meaning, also in
+answer mode:
+
+- `pause` and `decide` (below);
+- a `BUS-n answer` form: the notice as before;
+- a reply to another card: an answer to that card, as before. A reply to
+  the current decision card answers the decision;
+- a message that the owner sent before the current decision came: chat
+  with the lead. Hermes compares the Matrix `origin_server_ts` of the
+  message with `since`. The gateway event has no `origin_server_ts`, so a
+  Matrix handler keeps it for each lead-room message (the last 1000);
+  without it, Hermes uses the time of the gateway event. `since` is the
+  Hermes clock and `origin_server_ts` the homeserver clock, so clock skew
+  of a few seconds moves the line by that much.
 
 Two commands, as the whole message, in any case, with an optional full
 stop:
@@ -222,7 +235,11 @@ The commands go to the plugin also when the queue is not active: `pause`
 before a decision arrives keeps the room in chat.
 
 A keycap tap on a decision card sends `answer` with the decision id and the
-choice. Taps on cards without a decision work as before.
+choice. The plugin takes it only while the queue is active (else
+`not_current`). Taps on cards without a decision work as before.
+
+On upgrade, the plugin puts the cards and owner questions that are open
+already in the queue, so they come again as decisions. This is expected.
 
 | `queue_state` `event` | Line for the owner |
 | --- | --- |
@@ -281,7 +298,7 @@ dropped too, resolved cards first.
 | Variable | Default |
 | --- | --- |
 | `OWNER_CHAT_LEAD_ROOMS` | None. JSON, lead to room id, for example `{"cos": "!abc:matrix.org"}`. Without it the chat is off. |
-| `OWNER_CHAT_PLUGIN_URL` | `http://paperclip.paperclip.svc.cluster.local:3100/api/plugins/ryanjdillon.paperclip-linear-matrix/webhooks/owner-chat` |
+| `OWNER_CHAT_PLUGIN_URL` | `http://paperclip.paperclip.svc.cluster.local:3100/api/plugins/ryanjdillon.paperclip-matrix/webhooks/owner-chat` |
 | `OWNER_CHAT_SECRET_FILE` | `/run/owner-chat-secret/outbound`. Hermes reads it for each message, so a rotation needs no restart. |
 | `OWNER_CHAT_QUEUE_DIR` | `/run/owner-chat/queue`. It must exist, or the chat does not start. |
 
