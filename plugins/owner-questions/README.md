@@ -148,23 +148,39 @@ before, with or without it.
 
 ### Owner to lead
 
-- The owner's text in a lead room goes to the Paperclip plugin as
-  `owner_message`. The agent does not see it. Only the owner's text, and
-  only in a lead room. A `BUS-n answer` form does not go to the lead.
+- The hook skips each message in a lead room, so the agent never sees one.
+  The owner's text goes to the Paperclip plugin as `owner_message`. A
+  message from another user is dropped and logged. A `BUS-n answer` form,
+  or a message without text, gets a short notice and does not go to the
+  lead.
+- The POST runs in a background task, so the hook does not hold the
+  session. Hermes puts ⏳ on the owner's message, then ✅ when the plugin
+  takes it, or ⚠️ and a short notice in the room (a reply, not a thread).
 - A keycap tap on a card, or a reply to a card, goes as `answer`. A number
   is the option. Other text is the answer in the owner's words. A card with
   `multi: true` has no keycaps: reply with the numbers, for example `1, 3`.
-- After an answer Hermes adds ✅ to the card. A second tap does nothing.
+  After a tap Hermes adds ✅ to the card. A second tap does nothing. Each
+  card has its own lock, so taps on two cards do not wait for each other.
 - The Matrix event id is the idempotency key. The delivery id is a UUID made
   from it, so the same event always has the same delivery id, also after a
   restart. Hermes also keeps the last 2000 sent event ids and does not send
   one again.
+- The Matrix adapter batches quick text messages: it merges them into one
+  event with the event id of the first message and the whole text. Hermes
+  sends that whole text with that first event id.
 - Each POST is signed: `X-Owner-Chat-Signature: sha256=<hex>`, an
   HMAC-SHA256 over `<timestamp>.<raw body>`, with `X-Owner-Chat-Timestamp`
   and `X-Owner-Chat-Delivery`. A 5xx or no response is tried 2 more times,
   after 1 s and 3 s, under the same delivery id. A 4xx is not tried again.
-- When the plugin does not take a message, Hermes tells the owner in the
-  room.
+
+### Matrix settings for the lead rooms
+
+The adapter drops a room message without an @mention when `require_mention`
+is true, before the hook sees it. Thus each lead room must be in
+`MATRIX_FREE_RESPONSE_ROOMS` (or `free_response_rooms` under `matrix.extra`).
+The hook then keeps the agent out of these rooms. When `MATRIX_ALLOWED_ROOMS`
+is set, it must also hold the lead rooms. A room with 2 members or fewer is a
+DM for the adapter: it needs neither setting.
 
 ### Lead to owner
 
@@ -177,15 +193,18 @@ timer. For each file, in name order:
 | --- | --- |
 | `agent_message` | `**<author>:** <text>` |
 | `card` | The prompt, the numbered options and one keycap for each option. `owner_question` cards get the same keycaps. |
-| `card_resolved` | `Answered: <answer>` in the thread of the card. Taps then do nothing. |
+| `card_resolved` | `Answered: <answer>`, a reply to the card. Taps then do nothing. |
 
 Hermes deletes a file after the send. When Matrix fails, the file stays and
 Hermes sends it at the next file event or the next Matrix connect. A file that
 can never be sent (bad JSON, an unknown type or lead, a `card_resolved` for an
-unknown card) is renamed to `.bad-<name>` and logged.
+unknown card) is renamed to `.bad-<name>` and logged. Hermes keeps only the
+newest 100 such files.
 
 The map from a card's event id to the card is in
-`$HERMES_HOME/owner-questions/chat.json`.
+`$HERMES_HOME/owner-questions/chat.json`. A card older than 30 days is
+dropped, answered or not, with a log line. Above 2000 cards the oldest are
+dropped too, resolved cards first.
 
 ### Settings
 
