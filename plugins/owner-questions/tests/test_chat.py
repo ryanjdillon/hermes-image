@@ -1,11 +1,15 @@
 import asyncio
 import hashlib
 import hmac
+import http.client
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -179,6 +183,13 @@ class PluginClientTest(TmpCase):
                 self.transport.post.assert_called_once()
                 self.sleep.assert_not_awaited()
 
+    async def test_json_nested_too_deep_fails_closed(self):
+        self.transport.post.return_value = HttpReply(200, b"[" * 100_000)
+        with self.assertRaises(PluginError) as caught:
+            await self.client.post({"type": "owner_message"}, "d-10")
+        self.assertEqual(caught.exception.reason, "bad_reply")
+        self.transport.post.assert_called_once()
+
     async def test_502_then_success_is_signed_again_with_a_new_timestamp(self):
         self.transport.post.side_effect = [HttpReply(502, b""), OK]
         client = PluginClient(self.config.plugin_url, self.hmac_file, self.transport,
@@ -203,6 +214,38 @@ class PluginClientTest(TmpCase):
     def test_delivery_id_is_stable_per_event(self):
         self.assertEqual(chat.delivery_id("$a"), chat.delivery_id("$a"))
         self.assertNotEqual(chat.delivery_id("$a"), chat.delivery_id("$b"))
+
+
+class HttpTransportTest(unittest.TestCase):
+    def setUp(self):
+        self.opener = mock.create_autospec(urllib.request.urlopen)
+        self.transport = HttpTransport(opener=self.opener)
+        self.response = mock.create_autospec(http.client.HTTPResponse, instance=True)
+        self.response.__enter__.return_value = self.response
+        self.response.status = 200
+        self.response.read.return_value = b'{"ok":true}'
+        self.opener.return_value = self.response
+
+    def test_returns_the_status_and_a_bounded_body(self):
+        self.assertEqual(self.transport.post("http://plugin", b"{}", {}), OK)
+        self.response.read.assert_called_once_with(chat.MAX_REPLY_BYTES)
+        self.response.__exit__.assert_called_once()
+
+    def test_a_truncated_body_is_no_response(self):
+        self.response.read.side_effect = http.client.IncompleteRead(b'{"ok":', 5)
+        with self.assertRaises(OSError):
+            self.transport.post("http://plugin", b"{}", {})
+
+    def test_a_bad_status_line_is_no_response(self):
+        self.opener.side_effect = http.client.BadStatusLine("garbage")
+        with self.assertRaises(OSError):
+            self.transport.post("http://plugin", b"{}", {})
+
+    def test_an_http_error_gives_the_status_and_is_closed(self):
+        body = mock.create_autospec(io.BufferedIOBase, instance=True)
+        self.opener.side_effect = urllib.error.HTTPError("http://plugin", 502, "Bad Gateway", {}, body)
+        self.assertEqual(self.transport.post("http://plugin", b"{}", {}), HttpReply(502, b""))
+        body.close.assert_called_once()
 
 
 class ChatCase(TmpCase):

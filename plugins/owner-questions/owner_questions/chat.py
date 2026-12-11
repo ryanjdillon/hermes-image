@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -154,18 +155,25 @@ class HttpReply:
 
 class HttpTransport:
     """POST bytes with urllib. Return the HTTP status and the first 64 KiB of
-    the body. Raise OSError when no response comes."""
+    the body. Raise OSError when no full response comes, also for an
+    ``http.client.HTTPException`` such as ``IncompleteRead``."""
 
-    def __init__(self, timeout: float = 5.0):
+    def __init__(self, timeout: float = 5.0, *, opener: Callable[..., Any] = urllib.request.urlopen):
         self.timeout = timeout
+        self.opener = opener
 
     def post(self, url: str, body: bytes, headers: Mapping[str, str]) -> HttpReply:
         request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener(request, timeout=self.timeout) as response:
                 return HttpReply(response.status, response.read(MAX_REPLY_BYTES))
         except urllib.error.HTTPError as exc:
-            return HttpReply(exc.code, b"")
+            try:
+                return HttpReply(exc.code, b"")
+            finally:
+                exc.close()
+        except http.client.HTTPException as exc:
+            raise ConnectionError(f"bad HTTP response ({type(exc).__name__})") from exc
 
 
 def refusal_reason(body: bytes) -> Optional[str]:
@@ -177,7 +185,7 @@ def refusal_reason(body: bytes) -> Optional[str]:
     """
     try:
         reply = json.loads(body.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: JSON nested too deep
         return "bad_reply"
     if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
         return "bad_reply"
@@ -192,8 +200,8 @@ class PluginClient:
 
     A 5xx or no response is tried again with backoff under the same delivery
     id, with a new timestamp and signature. A refusal is not: a 2xx with
-    ``ok: false`` or without a JSON ``ok``, or a different 4xx. The secret is read from the file for each message, so a rotation needs no
-    restart.
+    ``ok: false`` or without a JSON ``ok``, or a different 4xx. The secret
+    is read from the file for each message, so a rotation needs no restart.
     """
 
     def __init__(
