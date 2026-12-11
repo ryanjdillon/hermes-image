@@ -182,7 +182,7 @@ success from a refusal:
 | `200 {"ok":true}` | The plugin took the message. | ✅ |
 | `200 {"ok":false,"reason":"<reason>"}` | The plugin refused the message and did nothing. Reasons are for example `bad_signature`, `stale` and `unknown_lead`. | ⚠️ and `Paperclip refused your message (<reason>).` No retry. |
 | 2xx with a body that is not JSON or has no `ok` | A refusal (fail closed), reason `bad_reply`. | ⚠️, no retry. |
-| 5xx, or no response | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
+| 5xx, or no full response (for example a truncated body) | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
 | A different 4xx | A refusal, reason `HTTP <status>`. | ⚠️, no retry. |
 
 Hermes reads at most 64 KiB of the body. Only a reason of 1 to 64
