@@ -19,7 +19,7 @@ OWNER = "@owner:matrix.org"
 OTHER = "@someone:matrix.org"
 COS_ROOM = "!cos:matrix.org"
 OTHER_ROOM = "!home:matrix.org"
-SECRET = b"outbound-test-secret"
+HMAC_MATERIAL = b"outbound-test-material"
 NOW = 1_765_000_000
 
 CARD = {"type": "card", "lead": "cos", "issueId": "issue-1", "interactionId": "ia-1",
@@ -76,10 +76,10 @@ class TmpCase(unittest.IsolatedAsyncioTestCase):
         self.tmp = Path(tmp.name)
         self.queue = self.tmp / "queue"
         self.queue.mkdir()
-        self.secret_file = self.tmp / "outbound"
-        self.secret_file.write_bytes(SECRET + b"\n")
+        self.hmac_file = self.tmp / "outbound"
+        self.hmac_file.write_bytes(HMAC_MATERIAL + b"\n")
         self.config = ChatConfig(lead_rooms={"cos": COS_ROOM}, plugin_url="http://plugin/owner-chat",
-                                 secret_file=self.secret_file, queue_dir=self.queue)
+                                 secret_file=self.hmac_file, queue_dir=self.queue)
 
 
 class ConfigTest(unittest.TestCase):
@@ -106,7 +106,7 @@ class PluginClientTest(TmpCase):
         self.transport = mock.create_autospec(HttpTransport, instance=True)
         self.transport.post.return_value = 200
         self.sleep = mock.create_autospec(asyncio.sleep)
-        self.client = PluginClient(self.config.plugin_url, self.secret_file, self.transport,
+        self.client = PluginClient(self.config.plugin_url, self.hmac_file, self.transport,
                                    clock=lambda: NOW, sleep=self.sleep)
 
     def sent(self, call):
@@ -119,7 +119,7 @@ class PluginClientTest(TmpCase):
         self.assertEqual(url, "http://plugin/owner-chat")
         self.assertEqual(headers[chat.TIMESTAMP_HEADER], str(NOW))
         self.assertEqual(headers[chat.DELIVERY_HEADER], "d-1")
-        expected = hmac.new(SECRET, f"{NOW}.".encode() + body, hashlib.sha256).hexdigest()
+        expected = hmac.new(HMAC_MATERIAL, f"{NOW}.".encode() + body, hashlib.sha256).hexdigest()
         self.assertEqual(headers[chat.SIGNATURE_HEADER], f"sha256={expected}")
         self.assertEqual(json.loads(body), {"type": "owner_message", "text": "hei"})
 
@@ -144,7 +144,7 @@ class PluginClientTest(TmpCase):
         self.sleep.assert_not_awaited()
 
     async def test_no_secret_sends_nothing(self):
-        self.secret_file.write_text("")
+        self.hmac_file.write_text("")
         with self.assertRaisesRegex(PluginError, "no outbound secret"):
             await self.client.post({"type": "owner_message"}, "d-5")
         self.transport.post.assert_not_called()
@@ -461,7 +461,7 @@ class WireChatTest(TmpCase):
         self.adapter._allowed_user_ids = {OWNER}
         self.adapter.send.return_value = SimpleNamespace(success=True, message_id="$sent")
         self.env = {chat.LEAD_ROOMS_ENV: json.dumps({"cos": COS_ROOM}), chat.QUEUE_DIR_ENV: str(self.queue),
-                    chat.SECRET_FILE_ENV: str(self.secret_file)}
+                    chat.SECRET_FILE_ENV: str(self.hmac_file)}
 
     def wire(self, env=None):
         matrix.wire_chat(self.client, self.adapter, self.env if env is None else env, self.tmp, "m.reaction")
