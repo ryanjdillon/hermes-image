@@ -1,0 +1,506 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from owner_questions import chat, fmt, matrix
+from owner_questions.chat import (ChatConfig, ChatRequest, ChatStore, HttpTransport, OwnerChat, PluginClient,
+                                  PluginError, QueueInbox)
+from owner_questions.inotify import DirectoryWatcher
+from owner_questions.matrix import AdapterMessenger
+
+OWNER = "@owner:matrix.org"
+OTHER = "@someone:matrix.org"
+COS_ROOM = "!cos:matrix.org"
+OTHER_ROOM = "!home:matrix.org"
+SECRET = b"outbound-test-secret"
+NOW = 1_765_000_000
+
+CARD = {"type": "card", "lead": "cos", "issueId": "issue-1", "interactionId": "ia-1",
+        "kind": "ask_user_questions", "prompt": "Start the POC?",
+        "options": [{"index": 1, "label": "Yes"}, {"index": 2, "label": "No"}], "multi": False}
+
+
+class MatrixClient:
+    """The part of the mautrix client that the wiring uses (a spec for the mock)."""
+
+    def add_event_handler(self, event_type, handler, wait_sync=True):
+        raise NotImplementedError
+
+
+class MatrixAdapter:
+    """The part of the Hermes Matrix adapter that the wiring uses (a spec for the mock)."""
+
+    _allowed_user_ids = None
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        raise NotImplementedError
+
+    async def _send_reaction(self, room_id, event_id, key):
+        raise NotImplementedError
+
+
+class BrokenEvent:
+    """An event whose fields raise, as a malformed event from the client could."""
+
+    @property
+    def sender(self):
+        raise RuntimeError("malformed event")
+
+    room_id = COS_ROOM
+    content = None
+
+
+def reaction(key, reacts_to, sender=OWNER, room=COS_ROOM, event_id="$tap"):
+    return SimpleNamespace(room_id=room, sender=sender, event_id=event_id,
+                           content={"m.relates_to": {"event_id": reacts_to, "key": key}})
+
+
+def message(text, user=OWNER, room=COS_ROOM, reply_to=None, platform="matrix", event_id="$m"):
+    return SimpleNamespace(
+        text=text, message_id=event_id, reply_to_message_id=reply_to,
+        source=SimpleNamespace(platform=SimpleNamespace(value=platform), chat_id=room, user_id=user,
+                               thread_id=None))
+
+
+class TmpCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.queue = self.tmp / "queue"
+        self.queue.mkdir()
+        self.secret_file = self.tmp / "outbound"
+        self.secret_file.write_bytes(SECRET + b"\n")
+        self.config = ChatConfig(lead_rooms={"cos": COS_ROOM}, plugin_url="http://plugin/owner-chat",
+                                 secret_file=self.secret_file, queue_dir=self.queue)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_off_without_lead_rooms(self):
+        self.assertIsNone(ChatConfig.from_env({}))
+
+    def test_values_are_stripped_and_defaults_apply(self):
+        config = ChatConfig.from_env({chat.LEAD_ROOMS_ENV: '{"cos": "!cos:matrix.org"}\n'})
+        self.assertEqual(config.lead_rooms, {"cos": COS_ROOM})
+        self.assertEqual(config.plugin_url, chat.DEFAULT_PLUGIN_URL)
+        self.assertEqual(config.queue_dir, Path(chat.DEFAULT_QUEUE_DIR))
+        self.assertEqual(config.lead_for_room(COS_ROOM), "cos")
+        self.assertIsNone(config.lead_for_room(OTHER_ROOM))
+
+    def test_bad_lead_rooms(self):
+        for raw in ("[]", "{}", '{"cos": 1}', '{"a": "!r", "b": "!r"}', "{bad"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                ChatConfig.from_env({chat.LEAD_ROOMS_ENV: raw})
+
+
+class PluginClientTest(TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.transport = mock.create_autospec(HttpTransport, instance=True)
+        self.transport.post.return_value = 200
+        self.sleep = mock.create_autospec(asyncio.sleep)
+        self.client = PluginClient(self.config.plugin_url, self.secret_file, self.transport,
+                                   clock=lambda: NOW, sleep=self.sleep)
+
+    def sent(self, call):
+        url, body, headers = call.args
+        return url, body, headers
+
+    async def test_signature_over_timestamp_and_raw_body(self):
+        await self.client.post({"type": "owner_message", "text": "hei"}, "d-1")
+        url, body, headers = self.sent(self.transport.post.call_args)
+        self.assertEqual(url, "http://plugin/owner-chat")
+        self.assertEqual(headers[chat.TIMESTAMP_HEADER], str(NOW))
+        self.assertEqual(headers[chat.DELIVERY_HEADER], "d-1")
+        expected = hmac.new(SECRET, f"{NOW}.".encode() + body, hashlib.sha256).hexdigest()
+        self.assertEqual(headers[chat.SIGNATURE_HEADER], f"sha256={expected}")
+        self.assertEqual(json.loads(body), {"type": "owner_message", "text": "hei"})
+
+    async def test_5xx_is_tried_again_under_the_same_delivery(self):
+        self.transport.post.side_effect = [503, OSError("reset"), 200]
+        await self.client.post({"type": "owner_message"}, "d-2")
+        self.assertEqual(self.transport.post.call_count, 3)
+        self.assertEqual({c.args[2][chat.DELIVERY_HEADER] for c in self.transport.post.call_args_list}, {"d-2"})
+        self.assertEqual([c.args[0] for c in self.sleep.await_args_list], [1.0, 3.0])
+
+    async def test_gives_up_after_the_backoff(self):
+        self.transport.post.return_value = 502
+        with self.assertRaisesRegex(PluginError, "HTTP 502"):
+            await self.client.post({"type": "owner_message"}, "d-3")
+        self.assertEqual(self.transport.post.call_count, 3)
+
+    async def test_401_is_not_tried_again(self):
+        self.transport.post.return_value = 401
+        with self.assertRaisesRegex(PluginError, "401"):
+            await self.client.post({"type": "owner_message"}, "d-4")
+        self.transport.post.assert_called_once()
+        self.sleep.assert_not_awaited()
+
+    async def test_no_secret_sends_nothing(self):
+        self.secret_file.write_text("")
+        with self.assertRaisesRegex(PluginError, "no outbound secret"):
+            await self.client.post({"type": "owner_message"}, "d-5")
+        self.transport.post.assert_not_called()
+
+    def test_delivery_id_is_stable_per_event(self):
+        self.assertEqual(chat.delivery_id("$a"), chat.delivery_id("$a"))
+        self.assertNotEqual(chat.delivery_id("$a"), chat.delivery_id("$b"))
+
+
+class ChatCase(TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.messenger = mock.create_autospec(AdapterMessenger, instance=True)
+        self.messenger.send_text.return_value = "$sent"
+        self.client = mock.create_autospec(PluginClient, instance=True)
+        self.store_path = self.tmp / "chat.json"
+        self.chat = self.make_chat()
+
+    def make_chat(self):
+        return OwnerChat(config=self.config, owner_matrix_user=OWNER, messenger=self.messenger,
+                         client=self.client, store=ChatStore(self.store_path))
+
+    def posted(self, index=-1):
+        call = self.client.post.await_args_list[index]
+        return call.args[0], call.args[1]
+
+    async def send_card(self, card=CARD, event_id="$card"):
+        self.messenger.send_text.return_value = event_id
+        self.assertTrue(await self.chat.deliver(card))
+        self.messenger.reset_mock()
+        self.messenger.send_text.return_value = "$sent"
+        return event_id
+
+
+class MatchTest(ChatCase):
+    def test_owner_text_in_a_lead_room(self):
+        self.assertEqual(self.chat.match(COS_ROOM, OWNER, "Status?"), ChatRequest("cos", "Status?"))
+
+    def test_only_the_owner(self):
+        self.assertIsNone(self.chat.match(COS_ROOM, OTHER, "Status?"))
+
+    def test_only_lead_rooms(self):
+        self.assertIsNone(self.chat.match(OTHER_ROOM, OWNER, "Status?"))
+
+    def test_not_a_bus_answer_form(self):
+        self.assertIsNone(self.chat.match(COS_ROOM, OWNER, "BUS-65 answer 2"))
+        self.assertIsNone(self.chat.match(COS_ROOM, OWNER, "BUS-41 answer: later"))
+        self.assertIsNotNone(self.chat.match(COS_ROOM, OWNER, "BUS-65: can you summarise it?"))
+
+    def test_empty_text(self):
+        self.assertIsNone(self.chat.match(COS_ROOM, OWNER, "  "))
+
+    async def test_reply_to_a_card(self):
+        card = await self.send_card()
+        request = self.chat.match(COS_ROOM, OWNER, "2", reply_to=card)
+        self.assertEqual(request.card_event, card)
+
+
+class OutboundTest(ChatCase):
+    async def test_owner_message(self):
+        self.assertTrue(await self.chat.send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        payload, delivery = self.posted()
+        self.assertEqual(payload, {"type": "owner_message", "lead": "cos", "matrixEventId": "$m1",
+                                   "text": "Status?"})
+        self.assertEqual(delivery, chat.delivery_id("$m1"))
+        self.messenger.send_text.assert_not_awaited()
+
+    async def test_same_event_is_sent_once_also_after_a_restart(self):
+        await self.chat.send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1")
+        await self.chat.send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1")
+        await self.make_chat().send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1")
+        self.client.post.assert_awaited_once()
+
+    async def test_failure_tells_the_owner_and_allows_a_retry(self):
+        self.client.post.side_effect = PluginError("HTTP 503")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        self.assertIn("Paperclip did not get your message", self.messenger.send_text.await_args.args[1])
+        self.assertEqual(self.messenger.send_text.await_args.kwargs["reply_to"], "$m1")
+        self.client.post.side_effect = None
+        self.assertTrue(await self.chat.send_request(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+
+    async def test_tap_posts_the_answer(self):
+        card = await self.send_card()
+        self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap"))
+        payload, delivery = self.posted()
+        self.assertEqual(payload, {"type": "answer", "issueId": "issue-1", "interactionId": "ia-1",
+                                   "choice": {"index": 2, "label": "No"}, "text": None,
+                                   "matrixEventId": "$tap"})
+        self.assertEqual(delivery, chat.delivery_id("$tap"))
+        self.messenger.react.assert_awaited_once_with(COS_ROOM, card, "✅")
+
+    async def test_tap_without_variation_selector(self):
+        card = await self.send_card()
+        key = fmt.KEYCAPS[0].replace("️", "")
+        self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, key, "$tap"))
+        self.assertEqual(self.posted()[0]["choice"], {"index": 1, "label": "Yes"})
+
+    async def test_second_tap_does_nothing(self):
+        card = await self.send_card()
+        await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap1")
+        self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap2"))
+        self.assertFalse(await self.make_chat().handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap3"))
+        self.client.post.assert_awaited_once()
+
+    async def test_taps_that_do_not_count(self):
+        card = await self.send_card()
+        cases = [(COS_ROOM, OTHER, card, fmt.KEYCAPS[0]),  # not the owner
+                 (OTHER_ROOM, OWNER, card, fmt.KEYCAPS[0]),  # another room
+                 (COS_ROOM, OWNER, "$other", fmt.KEYCAPS[0]),  # not a card
+                 (COS_ROOM, OWNER, card, fmt.KEYCAPS[2]),  # not an option
+                 (COS_ROOM, OWNER, card, "👍")]
+        for room, sender, target, key in cases:
+            with self.subTest(room=room, sender=sender, target=target, key=key):
+                self.assertFalse(await self.chat.handle_reaction(room, sender, target, key, "$tap"))
+        self.client.post.assert_not_awaited()
+
+    async def test_failed_tap_tells_the_owner(self):
+        card = await self.send_card()
+        self.client.post.side_effect = PluginError("HTTP 500")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap"))
+        self.assertIn("Tap again later", self.messenger.send_text.await_args.args[1])
+        self.assertEqual(self.messenger.send_text.await_args.kwargs["thread_id"], card)
+        self.client.post.side_effect = None
+        self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap2"))
+
+    async def test_reply_with_a_number_is_a_choice(self):
+        card = await self.send_card()
+        request = self.chat.match(COS_ROOM, OWNER, "answer 1", reply_to=card)
+        self.assertTrue(await self.chat.send_request(request, COS_ROOM, "$r1"))
+        payload, _ = self.posted()
+        self.assertEqual((payload["choice"], payload["text"], payload["matrixEventId"]),
+                         ({"index": 1, "label": "Yes"}, None, "$r1"))
+
+    async def test_reply_with_words_is_text(self):
+        card = await self.send_card()
+        request = self.chat.match(COS_ROOM, OWNER, "Only after the budget review", reply_to=card)
+        await self.chat.send_request(request, COS_ROOM, "$r1")
+        self.assertEqual(self.posted()[0]["text"], "Only after the budget review")
+        self.assertIsNone(self.posted()[0]["choice"])
+
+    async def test_reply_with_a_number_that_is_not_an_option(self):
+        card = await self.send_card()
+        request = self.chat.match(COS_ROOM, OWNER, "7", reply_to=card)
+        self.assertFalse(await self.chat.send_request(request, COS_ROOM, "$r1"))
+        self.client.post.assert_not_awaited()
+        self.assertIn("Options are 1 to 2", self.messenger.send_text.await_args.args[1])
+
+    async def test_multi_card_takes_numbers_by_reply_only(self):
+        card = await self.send_card(dict(CARD, multi=True, options=CARD["options"] + [{"index": 3, "label": "Later"}]))
+        self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap"))
+        request = self.chat.match(COS_ROOM, OWNER, "1, 3", reply_to=card)
+        await self.chat.send_request(request, COS_ROOM, "$r1")
+        self.assertEqual(self.posted()[0]["text"], "1. Yes; 3. Later")
+
+    async def test_reply_after_an_answer_tells_the_owner(self):
+        card = await self.send_card()
+        await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap")
+        request = self.chat.match(COS_ROOM, OWNER, "2", reply_to=card)
+        self.assertFalse(await self.chat.send_request(request, COS_ROOM, "$r1"))
+        self.client.post.assert_awaited_once()
+        self.assertIn("has an answer already", self.messenger.send_text.await_args.args[1])
+
+
+class InboundTest(ChatCase):
+    async def test_agent_message_goes_to_the_lead_room(self):
+        self.assertTrue(await self.chat.deliver({"type": "agent_message", "lead": "cos", "issueId": "i",
+                                                 "commentId": "c", "author": "Chief of Staff", "text": "Done."}))
+        self.messenger.send_text.assert_awaited_once_with(COS_ROOM, "**Chief of Staff:** Done.",
+                                                          thread_id=None, reply_to=None)
+
+    async def test_card_gets_keycaps_and_a_record(self):
+        self.messenger.send_text.return_value = "$card"
+        self.assertTrue(await self.chat.deliver(CARD))
+        text = self.messenger.send_text.await_args.args[1]
+        self.assertIn("Start the POC?", text)
+        self.assertIn(f"{fmt.KEYCAPS[1]} No", text)
+        self.assertEqual([c.args[2] for c in self.messenger.react.await_args_list], list(fmt.KEYCAPS[:2]))
+        self.assertEqual(ChatStore(self.store_path).card("$card")["issueId"], "issue-1")
+
+    async def test_owner_question_card_gets_the_same_keycaps(self):
+        await self.chat.deliver(dict(CARD, kind="owner_question", interactionId=None))
+        self.assertIn("Owner question from cos", self.messenger.send_text.await_args.args[1])
+        self.assertEqual(self.messenger.react.await_count, 2)
+
+    async def test_card_resolved_replies_in_the_thread(self):
+        card = await self.send_card()
+        resolved = {"type": "card_resolved", "issueId": "issue-1", "interactionId": "ia-1", "answer": "2. No"}
+        self.assertTrue(await self.chat.deliver(resolved))
+        self.messenger.send_text.assert_awaited_once_with(COS_ROOM, "Answered: 2. No", thread_id=card,
+                                                          reply_to=None)
+        self.assertTrue(await self.chat.deliver(resolved))  # a repeat sends nothing
+        self.messenger.send_text.assert_awaited_once()
+        self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap"))
+
+    async def test_matrix_failure_keeps_the_message(self):
+        self.messenger.send_text.side_effect = RuntimeError("sync down")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.deliver(CARD))
+        self.messenger.send_text.side_effect = None
+        self.messenger.send_text.return_value = None
+        self.assertFalse(await self.chat.deliver({"type": "agent_message", "lead": "cos", "text": "x"}))
+
+    async def test_messages_that_can_never_be_sent(self):
+        for bad in ({"type": "nope"}, {"type": "agent_message", "lead": "cfo", "text": "x"},
+                    {"type": "agent_message", "lead": "cos", "text": ""},
+                    dict(CARD, options=[{"index": "1", "label": "x"}]),
+                    {"type": "card_resolved", "issueId": "unknown", "interactionId": None}, ["list"]):
+            with self.subTest(bad=bad), self.assertRaises(chat.InvalidMessage):
+                await self.chat.deliver(bad)
+
+
+class QueueTest(ChatCase):
+    def write(self, name, payload):
+        path = self.queue / name
+        path.write_text(json.dumps(payload) if not isinstance(payload, str) else payload)
+        return path
+
+    async def test_queue_to_room_in_name_order(self):
+        self.write("2-b.json", {"type": "agent_message", "lead": "cos", "author": "cos", "text": "second"})
+        self.write("1-a.json", {"type": "agent_message", "lead": "cos", "author": "cos", "text": "first"})
+        self.write(".tmp-c.json", {"type": "agent_message", "lead": "cos", "text": "partial"})
+        inbox = QueueInbox(self.queue, self.chat.deliver)
+        self.assertEqual(await inbox.drain(), 2)
+        self.assertEqual([c.args[1] for c in self.messenger.send_text.await_args_list],
+                         ["**cos:** first", "**cos:** second"])
+        self.assertEqual(sorted(p.name for p in self.queue.iterdir()), [".tmp-c.json"])
+
+    async def test_failed_send_keeps_the_file_and_stops(self):
+        self.write("1-a.json", {"type": "agent_message", "lead": "cos", "text": "first"})
+        self.write("2-b.json", {"type": "agent_message", "lead": "cos", "text": "second"})
+        self.messenger.send_text.return_value = None
+        inbox = QueueInbox(self.queue, self.chat.deliver)
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertEqual(await inbox.drain(), 0)
+        self.messenger.send_text.assert_awaited_once()
+        self.assertEqual(len(list(self.queue.iterdir())), 2)
+
+    async def test_bad_files_are_set_aside(self):
+        self.write("1-a.json", "{broken")
+        self.write("2-b.json", {"type": "agent_message", "lead": "cfo", "text": "x"})
+        self.write("3-c.json", {"type": "agent_message", "lead": "cos", "text": "ok"})
+        inbox = QueueInbox(self.queue, self.chat.deliver)
+        with self.assertLogs("owner_questions", "ERROR"):
+            self.assertEqual(await inbox.drain(), 1)
+        self.assertEqual(sorted(p.name for p in self.queue.iterdir()), [".bad-1-a.json", ".bad-2-b.json"])
+
+    async def test_an_error_in_deliver_does_not_escape(self):
+        deliver = mock.create_autospec(OwnerChat.deliver)
+        deliver.side_effect = RuntimeError("bug")
+        self.write("1-a.json", {"type": "agent_message"})
+        inbox = QueueInbox(self.queue, lambda m: deliver(self.chat, m))
+        with self.assertLogs("owner_questions", "ERROR"):
+            inbox.request()
+            await inbox.wait()
+        self.assertEqual([p.name for p in self.queue.iterdir()], [".bad-1-a.json"])
+
+    async def test_inotify_drains_a_file_that_arrives(self):
+        inbox = QueueInbox(self.queue, self.chat.deliver)
+        delivered = asyncio.Event()
+        self.messenger.send_text.side_effect = lambda *a, **k: delivered.set() or "$sent"
+        watcher = DirectoryWatcher(self.queue, inbox.request)
+        watcher.start(asyncio.get_running_loop())
+        self.addCleanup(watcher.close)
+        tmp = self.queue / ".tmp-1.json"
+        tmp.write_text(json.dumps({"type": "agent_message", "lead": "cos", "text": "hei"}))
+        os.replace(tmp, self.queue / "1-a.json")  # the sidecar's rename
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        await inbox.wait()
+        self.assertEqual(list(self.queue.iterdir()), [])
+
+
+class DispatchTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.chat = mock.create_autospec(OwnerChat, instance=True)
+        self.chat.messenger = mock.create_autospec(AdapterMessenger, instance=True)
+
+    async def test_owner_text_is_skipped(self):
+        request = ChatRequest("cos", "Status?")
+        self.chat.match.return_value = request
+        result = await chat.dispatch(self.chat, message("Status?", reply_to="$x"))
+        self.assertEqual(result["action"], "skip")
+        self.chat.send_request.assert_awaited_once_with(request, COS_ROOM, "$m")
+        self.assertEqual(self.chat.match.call_args.kwargs["reply_to"], "$x")
+
+    async def test_other_messages_go_to_the_agent(self):
+        self.chat.match.return_value = None
+        self.assertIsNone(await chat.dispatch(self.chat, message("hello", room=OTHER_ROOM)))
+        self.assertIsNone(await chat.dispatch(self.chat, message("hello", platform="telegram")))
+        self.assertIsNone(await chat.dispatch(None, message("hello")))
+        self.chat.send_request.assert_not_awaited()
+
+    async def test_no_exception_escapes(self):
+        self.chat.match.side_effect = RuntimeError("bad state")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertIsNone(await chat.dispatch(self.chat, message("Status?")))
+        self.chat.match.side_effect = None
+        self.chat.match.return_value = ChatRequest("cos", "Status?")
+        self.chat.send_request.side_effect = RuntimeError("boom")
+        self.chat.messenger.send_text.side_effect = RuntimeError("Matrix down too")
+        with self.assertLogs("owner_questions", "WARNING"):
+            result = await chat.dispatch(self.chat, message("Status?"))
+        self.assertEqual(result["action"], "skip")
+
+
+class WireChatTest(TmpCase):
+    def setUp(self):
+        super().setUp()
+        matrix._reset()
+        self.addCleanup(matrix._reset)
+        self.client = mock.create_autospec(MatrixClient, instance=True)
+        self.adapter = mock.create_autospec(MatrixAdapter, instance=True)
+        self.adapter._allowed_user_ids = {OWNER}
+        self.adapter.send.return_value = SimpleNamespace(success=True, message_id="$sent")
+        self.env = {chat.LEAD_ROOMS_ENV: json.dumps({"cos": COS_ROOM}), chat.QUEUE_DIR_ENV: str(self.queue),
+                    chat.SECRET_FILE_ENV: str(self.secret_file)}
+
+    def wire(self, env=None):
+        matrix.wire_chat(self.client, self.adapter, self.env if env is None else env, self.tmp, "m.reaction")
+
+    async def test_off_without_lead_rooms(self):
+        self.wire(env={})
+        self.assertIsNone(matrix.chat())
+        self.client.add_event_handler.assert_not_called()
+
+    async def test_off_without_the_queue_directory(self):
+        with self.assertLogs("owner_questions", "ERROR"):
+            self.wire(env=dict(self.env, **{chat.QUEUE_DIR_ENV: str(self.tmp / "missing")}))
+        self.assertIsNone(matrix.chat())
+
+    async def test_wire_adds_a_reaction_handler_and_drains_the_backlog(self):
+        (self.queue / "1-a.json").write_text('{"type": "agent_message", "lead": "cos", "text": "x"}')
+        self.wire()
+        self.assertIsNotNone(matrix.chat())
+        args, kwargs = self.client.add_event_handler.call_args
+        self.assertEqual(args[0], "m.reaction")
+        self.assertFalse(kwargs["wait_sync"])
+        await matrix._chat_inbox.wait()
+        self.assertEqual(list(self.queue.iterdir()), [])
+        self.adapter.send.assert_awaited_once()
+
+    async def test_reaction_handler_never_raises(self):
+        self.wire()
+        handler = self.client.add_event_handler.call_args.args[1]
+        with self.assertLogs("owner_questions", "WARNING"):
+            await handler(BrokenEvent())
+        await handler(object())  # no fields at all: not a tap, nothing logged
+
+    async def test_hook_routes_lead_room_text_to_the_chat(self):
+        chat_service = mock.create_autospec(OwnerChat, instance=True)
+        chat_service.match.return_value = ChatRequest("cos", "Status?")
+        matrix._chat = chat_service
+        result = await matrix.pre_gateway_dispatch(event=message("Status?"))
+        self.assertEqual(result["reason"], "owner-chat")
+
+
+if __name__ == "__main__":
+    unittest.main()

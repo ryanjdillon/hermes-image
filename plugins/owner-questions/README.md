@@ -1,7 +1,8 @@
 # owner-questions
 
 A Hermes plugin. The owner answers a Linear owner question on Matrix with one
-reaction tap (DIL-1139).
+reaction tap (DIL-1139). The owner also chats with the Paperclip leads in
+Matrix (DIL-1150): see "Owner chat with the Paperclip leads".
 
 ## What it does
 
@@ -137,6 +138,65 @@ On 2026-12-09 the Hermes Linear key was the owner's user.
 When the owner user, the room, the owner id or the Linear key is missing, the
 plugin logs an error and does not start. An error in the plugin never stops
 the Matrix connect. Hermes and Matrix work as before.
+
+## Owner chat with the Paperclip leads
+
+The owner chats with each Paperclip lead in one Matrix room (DIL-1150). The
+module is `owner_questions/chat.py`. It starts only when
+`OWNER_CHAT_LEAD_ROOMS` is set. The Linear owner questions above work as
+before, with or without it.
+
+### Owner to lead
+
+- The owner's text in a lead room goes to the Paperclip plugin as
+  `owner_message`. The agent does not see it. Only the owner's text, and
+  only in a lead room. A `BUS-n answer` form does not go to the lead.
+- A keycap tap on a card, or a reply to a card, goes as `answer`. A number
+  is the option. Other text is the answer in the owner's words. A card with
+  `multi: true` has no keycaps: reply with the numbers, for example `1, 3`.
+- After an answer Hermes adds ✅ to the card. A second tap does nothing.
+- The Matrix event id is the idempotency key. The delivery id is a UUID made
+  from it, so the same event always has the same delivery id, also after a
+  restart. Hermes also keeps the last 2000 sent event ids and does not send
+  one again.
+- Each POST is signed: `X-Owner-Chat-Signature: sha256=<hex>`, an
+  HMAC-SHA256 over `<timestamp>.<raw body>`, with `X-Owner-Chat-Timestamp`
+  and `X-Owner-Chat-Delivery`. A 5xx or no response is tried 2 more times,
+  after 1 s and 3 s, under the same delivery id. A 4xx is not tried again.
+- When the plugin does not take a message, Hermes tells the owner in the
+  room.
+
+### Lead to owner
+
+The webhook-handler sidecar verifies each plugin message and writes it as one
+JSON file to the queue directory, with a temporary name that starts with a dot
+and then a rename. Hermes watches the directory with inotify. There is no
+timer. For each file, in name order:
+
+| Type | In the lead room |
+| --- | --- |
+| `agent_message` | `**<author>:** <text>` |
+| `card` | The prompt, the numbered options and one keycap for each option. `owner_question` cards get the same keycaps. |
+| `card_resolved` | `Answered: <answer>` in the thread of the card. Taps then do nothing. |
+
+Hermes deletes a file after the send. When Matrix fails, the file stays and
+Hermes sends it at the next file event or the next Matrix connect. A file that
+can never be sent (bad JSON, an unknown type or lead, a `card_resolved` for an
+unknown card) is renamed to `.bad-<name>` and logged.
+
+The map from a card's event id to the card is in
+`$HERMES_HOME/owner-questions/chat.json`.
+
+### Settings
+
+| Variable | Default |
+| --- | --- |
+| `OWNER_CHAT_LEAD_ROOMS` | None. JSON, lead to room id, for example `{"cos": "!abc:matrix.org"}`. Without it the chat is off. |
+| `OWNER_CHAT_PLUGIN_URL` | `http://paperclip.paperclip.svc.cluster.local:3100/api/plugins/ryanjdillon.paperclip-linear-matrix/webhooks/owner-chat` |
+| `OWNER_CHAT_SECRET_FILE` | `/run/owner-chat-secret/outbound`. Hermes reads it for each message, so a rotation needs no restart. |
+| `OWNER_CHAT_QUEUE_DIR` | `/run/owner-chat/queue`. It must exist, or the chat does not start. |
+
+The owner is the same Matrix user as for the owner questions.
 
 ## Enable
 

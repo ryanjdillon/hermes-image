@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-owner-questions"
-version = "0.1.0"
-description = "Answer Linear owner questions on Matrix with one reaction tap (DIL-1139)."
+version = "0.2.0"
+description = "Answer Linear owner questions on Matrix with one tap (DIL-1139) and chat with the Paperclip leads (DIL-1150)."
 requires-python = ">=3.11"
 dependencies = []
 
