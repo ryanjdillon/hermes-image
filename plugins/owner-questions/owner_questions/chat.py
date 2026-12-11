@@ -10,6 +10,14 @@ Each lead has one Matrix room. Two directions:
   directory with inotify, sends each message to the lead's room and deletes
   the file.
 
+The decision queue (contract v1.3, DIL-1158). The plugin sends the owner's
+decisions one at a time to a lead room, as a ``card`` with a ``decision``
+marker, and tells Hermes each change of the queue with ``queue_state``.
+While the room's queue is active, every owner message in the room is the
+answer to the current decision: Hermes sends ``answer`` with the decision id
+and the raw text, and the plugin parses it. ``pause`` sends ``queue_pause``
+and makes the room chat again; ``decide`` sends ``queue_resume``.
+
 The reply (contract v1.2). The Paperclip host writes the whole webhook
 reply, not the plugin:
 
@@ -80,6 +88,10 @@ _REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 REFUSED_PREFIX = "owner-chat refused:"
 MAX_REPLY_BYTES = 64 * 1024
 _NUMBER_LIST = re.compile(r"^\s*\d{1,2}(?:\s*[, ]\s*\d{1,2})+\s*$")
+# ``pause`` and ``decide``: the whole message, in any case, with an optional full stop.
+_COMMAND = re.compile(r"^\s*(pause|decide)\s*[.!]?\s*$", re.IGNORECASE)
+COMMANDS = {"pause": "queue_pause", "decide": "queue_resume"}
+QUEUE_EVENTS = ("started", "resumed", "paused", "waiting", "done", "empty")
 
 
 class PluginError(RuntimeError):
@@ -292,7 +304,7 @@ CARD_MAX_AGE_SECONDS = 30 * 24 * 3600
 
 
 def _empty() -> dict[str, Any]:
-    return {"version": STATE_VERSION, "cards": {}, "sent": []}
+    return {"version": STATE_VERSION, "cards": {}, "sent": [], "queues": {}}
 
 
 class ChatStore:
@@ -308,6 +320,9 @@ class ChatStore:
         self.max_cards = max_cards
         self.max_age = max_age
         self._data = self._load()
+        # "queues" came with contract v1.3; a v1 file without it is still valid.
+        if not isinstance(self._data.get("queues"), dict):
+            self._data["queues"] = {}
         self._prune()
         self._sent = set(self._data["sent"])
         self._lock = asyncio.Lock()
@@ -358,6 +373,27 @@ class ChatStore:
             card["resolved"] = answer
             await self._save()
 
+    def card_for_decision(self, decision_id: str) -> Optional[tuple[str, dict[str, Any]]]:
+        """The newest card of a decision."""
+        found = [(event_id, card) for event_id, card in self._data["cards"].items()
+                 if card.get("decisionId") == decision_id]
+        return max(found, key=lambda item: item[1].get("at") or 0) if found else None
+
+    def queue(self, lead: str) -> dict[str, Any]:
+        """The decision queue of a lead room as the plugin last said: active, and the decision id."""
+        queue = self._data["queues"].get(lead)
+        if not isinstance(queue, dict):
+            return {"active": False, "decisionId": None}
+        return {"active": bool(queue.get("active")), "decisionId": queue.get("decisionId")}
+
+    async def set_queue(self, lead: str, active: bool, decision_id: Optional[str]) -> None:
+        current = self.queue(lead)
+        wanted = {"active": active, "decisionId": decision_id if active else None}
+        if current == wanted and lead in self._data["queues"]:
+            return
+        self._data["queues"][lead] = wanted
+        await self._save()
+
     def was_sent(self, matrix_event_id: str) -> bool:
         return matrix_event_id in self._sent
 
@@ -393,6 +429,10 @@ ANSWER_FAILED = "Paperclip did not get your answer. Try again later."
 MESSAGE_REFUSED = "Paperclip refused your message ({reason})."
 ANSWER_REFUSED = "Paperclip refused your answer ({reason})."
 ALREADY_ANSWERED = "This card has an answer already. I did not send it again."
+BAD_ANSWER = "Reply with an option number or your own words."
+BAD_ANSWER_NUMBER = "Reply with an option number."
+NOT_CURRENT = "That decision is not open now. Send `decide` to see the current one."
+NO_QUEUE = "This room has no decision queue."
 
 
 class ChatMessenger(Messenger, Protocol):
@@ -406,6 +446,8 @@ class ChatRequest:
     lead: str
     text: str
     card_event: Optional[str] = None  # set for a reply to a card
+    command: Optional[str] = None  # queue_pause or queue_resume
+    decision_id: Optional[str] = None  # set while the room's queue is active
 
 
 def _choice(card: Mapping[str, Any], number: int) -> Optional[dict[str, Any]]:
@@ -416,7 +458,58 @@ def _choice(card: Mapping[str, Any], number: int) -> Optional[dict[str, Any]]:
     return None
 
 
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def decision_text(lead: str, card: Mapping[str, Any]) -> str:
+    """The text of the current decision of a queue: "2 of 5", the prompt, the
+    options with the recommended one first and its effect, and context."""
+    decision = card.get("decision") or {}
+    lines = [f"**Decision {decision.get('position')} of {decision.get('total')} from {lead}**", "",
+             str(card.get("prompt") or "")]
+    options = card.get("options") or []
+    if options:
+        lines.append("")
+        for position, option in enumerate(options):
+            mark = fmt.KEYCAPS[position] if position < len(fmt.KEYCAPS) else f"{position + 1}."
+            label = option["label"] + (" (recommended)" if option.get("recommended") else "")
+            effect = option.get("effect")
+            lines.append(f"{mark} {label}: {effect}" if effect else f"{mark} {label}")
+    if decision.get("context"):
+        lines += ["", f"Context: {decision['context']}"]
+    lines.append("")
+    if options and card.get("multi"):
+        how = "Reply with one or more numbers, for example `1, 3`"
+    elif options:
+        how = "Reply with a number"
+    else:
+        how = "Reply with your answer"
+    if options and decision.get("other"):
+        how += ", or with your own words"
+    lines.append(f"{how}. Send `pause` to chat.")
+    return "\n".join(lines)
+
+
+def queue_notice(message: Mapping[str, Any]) -> Optional[str]:
+    """The line for the owner of a ``queue_state``, or None."""
+    event, waiting, decided = message.get("event"), message.get("waiting", 0), message.get("decided", 0)
+    if event == "done":
+        return f"done: {decided} decided" if decided else "No decisions waiting."
+    if event == "empty":
+        return "No decisions waiting."
+    if event == "paused":
+        if waiting:
+            return f"Paused. {_plural(waiting, 'decision')} waiting — send `decide` to go on."
+        return "Paused. Send `decide` to start the decisions."
+    if event == "waiting":
+        return f"{_plural(waiting, 'decision')} waiting — send `decide`"
+    return None
+
+
 def card_text(lead: str, card: Mapping[str, Any]) -> str:
+    if card.get("decision"):
+        return decision_text(lead, card)
     title = CARD_KINDS.get(card.get("kind", ""), "Question")
     lines = [f"**{title} from {lead}**", "", str(card.get("prompt") or "")]
     options = card.get("options") or []
@@ -511,12 +604,22 @@ class OwnerChat:
     ) -> Optional[ChatRequest]:
         """Owner text in a lead room, or None for a message that is not for a lead.
 
-        A ``BUS-n answer`` form is not for a lead.
+        A ``BUS-n answer`` form is not for a lead. ``pause`` and ``decide``
+        are queue commands. While the room's decision queue is active, every
+        other message answers the current decision.
         """
         if sender != self.owner or not text or not text.strip():
             return None
         lead = self.config.lead_for_room(room_id)
-        if lead is None or fmt.parse_typed(text) is not None:
+        if lead is None:
+            return None
+        command = _COMMAND.match(text)
+        if command:
+            return ChatRequest(lead, text, command=COMMANDS[command.group(1).lower()])
+        queue = self.store.queue(lead)
+        if queue["active"] and queue["decisionId"]:
+            return ChatRequest(lead, text, decision_id=queue["decisionId"])
+        if fmt.parse_typed(text) is not None:
             return None
         for related in (reply_to, thread_id):
             card = self.store.card(related) if related else None
@@ -542,6 +645,15 @@ class OwnerChat:
 
     async def _relay(self, request: ChatRequest, room_id: str, event_id: str) -> Optional[str]:
         """Return None when sent, else the notice for the owner."""
+        if request.command is not None:
+            payload = {"type": request.command, "lead": request.lead, "matrixEventId": event_id}
+            problem = await self._post(payload, event_id, MESSAGE_FAILED, MESSAGE_REFUSED,
+                                       reasons={"no_queue": NO_QUEUE})
+            if problem is None and request.command == "queue_pause":
+                await self.store.set_queue(request.lead, False, None)  # chat at once; queue_state follows
+            return problem
+        if request.decision_id is not None:
+            return await self._answer_decision(request, event_id)
         if request.card_event is None:
             payload = {"type": "owner_message", "lead": request.lead, "matrixEventId": event_id,
                        "text": request.text}
@@ -551,6 +663,17 @@ class OwnerChat:
         if choice is None and text is None:
             return f"Options are 1 to {len(card.get('options') or [])}."
         return await self._answer(request.card_event, card, choice, text, event_id)
+
+    async def _answer_decision(self, request: ChatRequest, event_id: str) -> Optional[str]:
+        """The owner's text answers the current decision. The plugin parses it."""
+        found = self.store.card_for_decision(request.decision_id)
+        card = found[1] if found else {}
+        payload = {"type": "answer", "decisionId": request.decision_id, "issueId": card.get("issueId"),
+                   "interactionId": card.get("interactionId"), "choice": None, "text": request.text,
+                   "matrixEventId": event_id}
+        bad = BAD_ANSWER if card.get("other", True) else BAD_ANSWER_NUMBER
+        return await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED,
+                                reasons={"bad_answer": bad, "not_current": NOT_CURRENT})
 
     @staticmethod
     def _reply_answer(card: Mapping[str, Any], text: str) -> tuple[Optional[dict], Optional[str]]:
@@ -612,15 +735,23 @@ class OwnerChat:
             payload = {"type": "answer", "issueId": card.get("issueId"),
                        "interactionId": card.get("interactionId"), "choice": choice, "text": text,
                        "matrixEventId": event_id}
-            problem = await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED)
+            reasons = None
+            if card.get("decisionId"):
+                # A tap on a decision card answers that decision (contract v1.3).
+                payload = {"type": "answer", "decisionId": card["decisionId"], **{
+                    k: v for k, v in payload.items() if k != "type"}}
+                reasons = {"bad_answer": BAD_ANSWER_NUMBER, "not_current": NOT_CURRENT}
+            problem = await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED, reasons=reasons)
             if problem is not None:
                 return problem
             await self.store.mark_answered(card_event, event_id)
             return None
 
-    async def _post(self, payload: dict, event_id: str, failed: str, refused: str) -> Optional[str]:
-        """Return None when sent. Else the notice for the owner: ``refused``
-        with the reason for a refusal, ``failed`` for other failures."""
+    async def _post(self, payload: dict, event_id: str, failed: str, refused: str, *,
+                    reasons: Optional[Mapping[str, str]] = None) -> Optional[str]:
+        """Return None when sent. Else the notice for the owner: the line in
+        ``reasons`` for a known refusal reason, ``refused`` with the reason for
+        another refusal, ``failed`` for other failures."""
         if self.store.was_sent(event_id) or event_id in self._in_flight:
             return None  # the same Matrix event again, for example after a restart
         self._in_flight.add(event_id)
@@ -630,6 +761,8 @@ class OwnerChat:
             logger.warning("owner-chat: %s %s to %s failed: %s", payload["type"], event_id,
                            payload.get("lead") or payload.get("issueId"), exc)
             reason = exc.reason if isinstance(exc, PluginError) else None
+            if reason and reasons and reason in reasons:
+                return reasons[reason]
             return refused.format(reason=reason) if reason else failed
         finally:
             self._in_flight.discard(event_id)
@@ -657,6 +790,8 @@ class OwnerChat:
             return await self._deliver_card(message)
         if kind == "card_resolved":
             return await self._deliver_resolved(message)
+        if kind == "queue_state":
+            return await self._deliver_queue_state(message)
         raise InvalidMessage(f"unknown type {kind!r}")
 
     def _room(self, message: Mapping[str, Any]) -> str:
@@ -676,18 +811,43 @@ class OwnerChat:
             if not (isinstance(option, Mapping) and isinstance(option.get("index"), int)
                     and isinstance(option.get("label"), str)):
                 raise InvalidMessage("card with a bad option")
-            options.append({"index": option["index"], "label": option["label"]})
+            entry = {"index": option["index"], "label": option["label"]}
+            if isinstance(option.get("effect"), str) and option["effect"].strip():
+                entry["effect"] = option["effect"].strip()
+            if option.get("recommended") is True:
+                entry["recommended"] = True
+            options.append(entry)
         card = {"lead": message["lead"], "room_id": room_id, "issueId": issue_id,
                 "interactionId": message.get("interactionId"), "kind": message.get("kind"),
                 "prompt": prompt, "options": options, "multi": bool(message.get("multi"))}
+        decision = _decision(message.get("decision"))
+        if decision is not None:
+            card.update(decision=decision, decisionId=decision["id"], other=decision["other"])
         event_id = await self._send(room_id, card_text(message["lead"], card))
         if not event_id:
             return False
         await self.store.record_card(event_id, card)
+        if decision is not None:
+            # The current decision: each owner message in the room answers it now.
+            await self.store.set_queue(message["lead"], True, decision["id"])
         if not card["multi"]:
             for key in fmt.KEYCAPS[: len(options)]:
                 await self._react(room_id, event_id, key)
         return True
+
+    async def _deliver_queue_state(self, message: Mapping[str, Any]) -> bool:
+        """Keep the room's queue mode, and tell the owner what changed."""
+        room_id = self._room(message)
+        active, decision_id = message.get("active"), message.get("decisionId")
+        if (not isinstance(active, bool) or message.get("event") not in QUEUE_EVENTS
+                or (decision_id is not None and not isinstance(decision_id, str))
+                or (active and not decision_id)
+                or not all(isinstance(message.get(k, 0), int) and message.get(k, 0) >= 0
+                           for k in ("waiting", "decided"))):
+            raise InvalidMessage("queue_state with bad fields")
+        await self.store.set_queue(message["lead"], active, decision_id)
+        notice = queue_notice(message)
+        return notice is None or bool(await self._send(room_id, notice))
 
     async def _deliver_resolved(self, message: Mapping[str, Any]) -> bool:
         issue_id = message.get("issueId")
@@ -732,6 +892,18 @@ class OwnerChat:
             await self.messenger.unreact(room_id, reaction_event_id)
         except Exception as exc:
             logger.warning("owner-chat: removing reaction %s failed: %s", reaction_event_id, exc)
+
+
+def _decision(raw: Any) -> Optional[dict[str, Any]]:
+    """The ``decision`` marker of a card, checked; None for a card without one."""
+    if raw is None:
+        return None
+    if not (isinstance(raw, Mapping) and isinstance(raw.get("id"), str) and raw["id"]
+            and isinstance(raw.get("position"), int) and isinstance(raw.get("total"), int)
+            and (raw.get("context") is None or isinstance(raw.get("context"), str))):
+        raise InvalidMessage("card with a bad decision marker")
+    return {"id": raw["id"], "position": raw["position"], "total": raw["total"],
+            "context": raw.get("context"), "other": raw.get("other") is True}
 
 
 # The queue ------------------------------------------------------------------
