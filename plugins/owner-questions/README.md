@@ -219,9 +219,10 @@ answer mode:
   with the lead. Hermes compares the Matrix `origin_server_ts` of the
   message with `since`. The gateway event has no `origin_server_ts`, so a
   Matrix handler keeps it for each lead-room message (the last 1000);
-  without it, Hermes uses the time of the gateway event. `since` is the
-  Hermes clock and `origin_server_ts` the homeserver clock, so clock skew
-  of a few seconds moves the line by that much.
+  without it, Hermes uses the time of the gateway event. The same handler
+  sees the echo of Hermes's own decision card, and sets `since` to the
+  card's `origin_server_ts`, so both sides use the homeserver clock. Until
+  the echo comes, `since` is the time when Hermes sent the card.
 
 Two commands, as the whole message, in any case, with an optional full
 stop:

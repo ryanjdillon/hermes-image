@@ -408,6 +408,16 @@ class ChatStore:
         self._data["queues"][lead] = wanted
         await self._save()
 
+    async def set_since(self, lead: str, decision_id: str, since: float) -> bool:
+        """Set ``since`` of the current decision; False when it is not current."""
+        queue = self._data["queues"].get(lead)
+        if not (isinstance(queue, dict) and queue.get("active") and queue.get("decisionId") == decision_id):
+            return False
+        if queue.get("since") != since:
+            queue["since"] = since
+            await self._save()
+        return True
+
     def was_sent(self, matrix_event_id: str) -> bool:
         return matrix_event_id in self._sent
 
@@ -583,14 +593,22 @@ class OwnerChat:
 
     # Message times ----------------------------------------------------------
 
-    def note_origin(self, room_id: str, event_id: str, origin_ts: float) -> None:
+    async def note_origin(self, room_id: str, event_id: str, origin_ts: float) -> None:
         """Keep the Matrix send time of a message in a lead room. The gateway
-        event has no ``origin_server_ts``; the Matrix wiring gives it here."""
+        event has no ``origin_server_ts``; the Matrix wiring gives it here.
+
+        The echo of Hermes's own decision card sets the queue's ``since`` to
+        the card's ``origin_server_ts``, so the owner's messages and the card
+        compare on the homeserver clock. Until the echo comes, ``since`` is
+        the Hermes delivery time."""
         if not event_id or self.config.lead_for_room(room_id) is None:
             return
         self._origin[event_id] = origin_ts
         while len(self._origin) > MAX_ORIGINS:
             del self._origin[next(iter(self._origin))]
+        card = self.store.card(event_id)
+        if card and card.get("decisionId") and card.get("room_id") == room_id:
+            await self.store.set_since(card["lead"], card["decisionId"], origin_ts)
 
     def origin(self, event_id: str) -> Optional[float]:
         return self._origin.get(event_id)
@@ -866,7 +884,12 @@ class OwnerChat:
         await self.store.record_card(event_id, card)
         if decision is not None:
             # The current decision: each owner message sent from now on answers it.
+            # The Hermes time counts until the card's echo gives the homeserver time;
+            # an echo that came before this record counts at once.
             await self.store.set_queue(message["lead"], True, decision["id"], self.clock())
+            echoed = self._origin.get(event_id)
+            if echoed is not None:
+                await self.store.set_since(message["lead"], decision["id"], echoed)
         if not card["multi"]:
             for key in fmt.KEYCAPS[: len(options)]:
                 await self._react(room_id, event_id, key)

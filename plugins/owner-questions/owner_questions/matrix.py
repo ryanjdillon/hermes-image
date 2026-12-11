@@ -267,8 +267,8 @@ def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_typ
         try:
             origin = owner_chat.matrix_seconds(getattr(event, "timestamp", None))
             if origin is not None:
-                chat_service.note_origin(str(getattr(event, "room_id", "") or ""),
-                                         str(getattr(event, "event_id", "") or ""), origin)
+                await chat_service.note_origin(str(getattr(event, "room_id", "") or ""),
+                                               str(getattr(event, "event_id", "") or ""), origin)
         except Exception as exc:
             logger.warning("owner-chat: message time failed: %s", exc)
 
