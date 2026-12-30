@@ -77,3 +77,19 @@ from hermes_cli.plugins_discovery import discover_entrypoint_manifests; \
 names = [m.name for m in discover_entrypoint_manifests()]; \
 print('entry-point plugins:', names); \
 sys.exit(0 if 'owner-questions' in names else 1)"
+
+# The camera-alerts plugin (DIL-1219): a camera alert goes to the Matrix home
+# room at once, with the camera's latest.jpg and one line that no model wrote.
+# When Frigate's GenAI review summary of the alert comes, the plugin edits the
+# same message to add it. The webhook-handler sidecar writes both to a queue
+# directory. See plugins/camera-alerts/README.md. Same checks as above.
+COPY plugins/camera-alerts /opt/camera-alerts
+RUN uv pip install --python /opt/hermes/.venv/bin/python3 /opt/camera-alerts \
+ && cd /opt/camera-alerts \
+ && PYTHONPATH=tests /opt/hermes/.venv/bin/python3 -m unittest discover -s tests \
+ && cd /opt/hermes && /opt/hermes/.venv/bin/python3 -c "\
+import sys; sys.path.insert(0, '/opt/hermes'); \
+from hermes_cli.plugins_discovery import discover_entrypoint_manifests; \
+names = [m.name for m in discover_entrypoint_manifests()]; \
+print('entry-point plugins:', names); \
+sys.exit(0 if 'camera-alerts' in names else 1)"
