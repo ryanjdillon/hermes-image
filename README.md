@@ -29,6 +29,7 @@ not need a rebase.
 | Plugin | What it does |
 | --- | --- |
 | [`owner-questions`](plugins/owner-questions/README.md) | The owner answers Linear owner questions on Matrix with one reaction tap (DIL-1139), and chats with the Paperclip leads in Matrix (DIL-1150). |
+| [`camera-alerts`](plugins/camera-alerts/README.md) | A camera alert goes to the Matrix home room with a snapshot at once. Frigate's review summary of the alert is added to the same message later (DIL-1219). |
 
 A plugin starts only when the Hermes config lists it in `plugins.enabled`.
 The build runs the tests of each plugin. The `test` workflow runs them on
