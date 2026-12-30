@@ -154,13 +154,19 @@ before, with or without it.
   or a message without text, gets a short notice and does not go to the
   lead.
 - The POST runs in a background task, so the hook does not hold the
-  session. Hermes puts ⏳ on the owner's message, then ✅ when the plugin
-  takes it, or ⚠️ and a short notice in the room (a reply, not a thread).
+  session. Hermes puts ✅ on the owner's message only after the plugin
+  takes it. When the plugin, or Hermes, refuses the message, Hermes puts ❌
+  and a notice that names the cause in the room (a reply, not a thread).
+  For other failures (no response, a 5xx) Hermes puts ⚠️ and a notice.
+  When the plugin takes longer than 2 s, Hermes puts ⏳ on the message
+  while it waits, and removes it after the reply.
 - A keycap tap on a card, or a reply to a card, goes as `answer`. A number
   is the option. Other text is the answer in the owner's words. A card with
   `multi: true` has no keycaps: reply with the numbers, for example `1, 3`.
-  After a tap Hermes adds ✅ to the card. A second tap does nothing. Each
-  card has its own lock, so taps on two cards do not wait for each other.
+  After a tap Hermes adds ✅ to the card. A second tap, or a reply to a card
+  that has an answer, sends nothing and gets the notice
+  `Already answered: <answer>. I did not send it again.` Each card has its
+  own lock, so taps on two cards do not wait for each other.
 - The Matrix event id is the idempotency key. The delivery id is a UUID made
   from it, so the same event always has the same delivery id, also after a
   restart. Hermes also keeps the last 2000 sent event ids and does not send
@@ -182,10 +188,10 @@ throws gives a 502 with the thrown message in `error`. Thus a refusal is a
 | Reply | Meaning | Hermes |
 | --- | --- | --- |
 | `200 {"deliveryId":"…","status":"success"}` | The plugin took the message. `{"ok":true}` is also a success. | ✅ |
-| 2xx with a different body, or a body that is not JSON | A refusal (fail closed), reason `bad_reply`. | ⚠️, no retry. |
-| `502 {"deliveryId":"…","status":"failed","error":"owner-chat refused: <reason>"}` | The plugin refused the message and did nothing. | ⚠️ and `Paperclip refused your message (<reason>).` No retry. |
+| 2xx with a different body, or a body that is not JSON | A refusal (fail closed), reason `bad_reply`. | ❌, no retry. |
+| `502 {"deliveryId":"…","status":"failed","error":"owner-chat refused: <reason>"}` | The plugin refused the message and did nothing. | ❌ and `Paperclip refused your message (<reason>).` No retry. |
 | A different 5xx, a 502 with a different `error`, or no full response (for example a truncated body) | A transient failure. | 2 more tries, after 1 s and 3 s, under the same delivery id. Each try has a new timestamp and signature. Then ⚠️. |
-| A different 4xx | A refusal, reason `HTTP <status>`. | ⚠️, no retry. |
+| A different 4xx | A refusal, reason `HTTP <status>`. | ❌, no retry. |
 
 The plugin reasons are `bad_signature`, `missing_headers`, `stale`,
 `invalid`, `unknown_lead`, `not_found`, `not_for_owner`, `bad_choice` and
@@ -252,12 +258,53 @@ already in the queue, so they come again as decisions. This is expected.
 
 | Refusal reason | Line for the owner |
 | --- | --- |
-| `bad_answer` | `Reply with an option number or your own words.` (or `Reply with an option number.` when the decision takes no own words). The queue waits. |
+| `bad_answer` | The cause, then the same decision again (the text of the decision card, without new keycaps). The queue waits. See below. |
 | `not_current` | ``That decision is not open now. Send `decide` to see the current one.`` |
 | `no_queue` | `This room has no decision queue.` |
+| `already_answered` | `This question has an answer already. Your answer did not count.` |
+
+The plugin does not say why it refused an answer (`bad_answer`). Hermes
+finds the cause with the same rules as the plugin, from the decision card:
+
+| Owner sends | Cause for the owner |
+| --- | --- |
+| Text, on a decision with options and no own words | `"Thursday" is not an option. This question takes only a number.` (`only numbers, for example 1, 3` for a multi decision) |
+| A number that is not an option | `7 is not an option. The options are 1 to 3.` |
+| More than one number, on a decision that is not multi | `This question takes one number only.` |
+| Text, on a decision with no options and no own words | `This question takes no answer in your own words.` |
+| Other | `Reply with an option number or your own words.` (or `Reply with an option number.`) |
+
+Hermes quotes at most 40 characters of the owner's text. When the plugin
+takes an answer to a decision, Hermes keeps the answer on the decision
+card. A later tap on that card gets `Already answered: <answer>`.
 
 The webhook-handler sidecar must take `queue_state` (nix-config
 `OWNER_CHAT_TYPES`); an older one refuses it with 400.
+
+### Matrix writes and rate limits
+
+All Matrix writes of the owner chat go through one outbox
+(`owner_questions/outbox.py`, DIL-1182): the notices, the reactions, the
+removal of ⏳ (a redaction), and the messages from the queue directory.
+
+- The outbox does one write at a time, in the order of the calls, with at
+  least 0.5 s between two writes. Thus one answer does not cause a burst.
+  A quick answer is one write (✅), because ⏳ comes only after 2 s.
+- When Matrix answers 429 (`M_LIMIT_EXCEEDED`), the outbox waits for the
+  `retry_after_ms` of the homeserver and tries the same write again. Without
+  `retry_after_ms` it waits 2 s, 4 s, 8 s and so on, at most 60 s for each
+  wait. It does not drop a write for a 429. Only after one hour of 429s does
+  it give up and log an error.
+- Other failures: a send is tried 3 times, a reaction or a redaction 2
+  times, with the same backoff. A notice that still fails is logged as an
+  error with its text (`owner-chat: could not tell the owner`).
+- mautrix does not keep `retry_after_ms` in its error. At the connect, the
+  plugin wraps `mautrix.api.make_request_error`, so a 429 error keeps the
+  value. Reactions and redactions use the adapter's mautrix client
+  directly, because the adapter's own methods log a failure and return
+  None. A send uses the adapter's `send` (format and E2EE retry), which
+  gives only the error text; the outbox then uses the last
+  `retry_after_ms` of the last 10 s.
 
 ### Matrix settings for the lead rooms
 

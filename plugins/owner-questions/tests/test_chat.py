@@ -15,11 +15,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from owner_questions import chat, fmt, matrix
+from owner_questions import chat, fmt, matrix, outbox
 from owner_questions.chat import (ChatConfig, ChatRequest, ChatStore, HttpReply, HttpTransport, OwnerChat,
                                   PluginClient, PluginError, QueueInbox)
 from owner_questions.inotify import DirectoryWatcher
 from owner_questions.matrix import AdapterMessenger
+from owner_questions.outbox import Outbox
 
 OWNER = "@owner:matrix.org"
 OTHER = "@someone:matrix.org"
@@ -30,6 +31,10 @@ NOW = 1_765_000_000
 OK = HttpReply(200, b'{"deliveryId":"d-1","status":"success"}')
 REASONS = ("bad_signature", "missing_headers", "stale", "invalid", "unknown_lead", "not_found",
            "not_for_owner", "bad_choice", "not_configured")
+
+
+async def no_sleep(_seconds):
+    """A sleep that returns at once, so the outbox retries do not slow the tests."""
 
 
 def failed(error):
@@ -295,9 +300,12 @@ class ChatCase(TmpCase):
         self.store_path = self.tmp / "chat.json"
         self.chat = self.make_chat()
 
-    def make_chat(self):
+    def make_chat(self, pending_after=0):
+        # pending_after=0: ⏳ goes on at once, so the tests see it.
         return OwnerChat(config=self.config, owner_matrix_user=OWNER, messenger=self.messenger,
-                         client=self.client, store=ChatStore(self.store_path), clock=lambda: NOW)
+                         client=self.client, store=ChatStore(self.store_path), clock=lambda: NOW,
+                         outbox=Outbox(self.messenger, spacing=0, sleep=no_sleep),
+                         pending_after=pending_after)
 
     def posted(self, index=-1):
         call = self.client.post.await_args_list[index]
@@ -373,7 +381,7 @@ class OutboundTest(ChatCase):
         self.client.post.side_effect = PluginError("plugin refused the message: stale", reason="stale")
         with self.assertLogs("owner_questions", "WARNING"):
             self.assertFalse(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
-        self.assertEqual(self.reactions("$m1"), ["⏳", "⚠️"])
+        self.assertEqual(self.reactions("$m1"), ["⏳", "❌"])
         self.messenger.send_text.assert_awaited_once_with(
             COS_ROOM, "Paperclip refused your message (stale).", thread_id=None, reply_to="$m1")
         self.client.post.assert_awaited_once()
@@ -401,12 +409,29 @@ class OutboundTest(ChatCase):
         self.assertTrue(await self.chat.handle_reaction(COS_ROOM, OWNER, card, key, "$tap"))
         self.assertEqual(self.posted()[0]["choice"], {"index": 1, "label": "Yes"})
 
-    async def test_second_tap_does_nothing(self):
+    async def test_second_tap_posts_nothing_and_tells_the_answer(self):
         card = await self.send_card()
         await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap1")
         self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap2"))
         self.assertFalse(await self.make_chat().handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap3"))
         self.client.post.assert_awaited_once()
+        self.assertEqual([c.args[1] for c in self.messenger.send_text.await_args_list],
+                         ["Already answered: Yes. I did not send it again."] * 2)
+        self.assertEqual(self.messenger.send_text.await_args.kwargs["reply_to"], card)
+
+    async def test_a_second_tap_while_the_first_posts_also_tells_the_answer(self):
+        card = await self.send_card()
+        await asyncio.gather(
+            self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap1"),
+            self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[1], "$tap2"))
+        self.assertEqual(self.messenger.send_text.await_args.args[1],
+                         "Already answered: Yes. I did not send it again.")
+
+    async def test_a_tap_that_is_not_an_option_on_an_answered_card_stays_quiet(self):
+        card = await self.send_card()
+        await self.chat.handle_reaction(COS_ROOM, OWNER, card, fmt.KEYCAPS[0], "$tap1")
+        self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, card, "👍", "$tap2"))
+        self.messenger.send_text.assert_not_awaited()
 
     async def test_two_quick_taps_on_one_card_post_once(self):
         card = await self.send_card()
@@ -488,7 +513,7 @@ class OutboundTest(ChatCase):
         self.assertFalse(await self.chat.relay(request, COS_ROOM, "$r1"))
         self.client.post.assert_not_awaited()
         self.assertIn("Options are 1 to 2", self.messenger.send_text.await_args.args[1])
-        self.assertEqual(self.reactions("$r1"), ["⏳", "⚠️"])
+        self.assertEqual(self.reactions("$r1"), ["⏳", "❌"])
 
     async def test_multi_card_takes_numbers_by_reply_only(self):
         card = await self.send_card(dict(CARD, multi=True, options=CARD["options"] + [{"index": 3, "label": "Later"}]))
@@ -503,7 +528,84 @@ class OutboundTest(ChatCase):
         request = self.chat.match(COS_ROOM, OWNER, "2", reply_to=card)
         self.assertFalse(await self.chat.relay(request, COS_ROOM, "$r1"))
         self.client.post.assert_awaited_once()
-        self.assertIn("has an answer already", self.messenger.send_text.await_args.args[1])
+        self.assertEqual(self.messenger.send_text.await_args.args[1],
+                         "Already answered: Yes. I did not send it again.")
+        self.assertEqual(self.reactions("$r1")[-1], "❌")
+
+
+class PendingTest(ChatCase):
+    """⏳ only for a slow POST, so a quick answer costs one Matrix write (DIL-1182)."""
+
+    def setUp(self):
+        super().setUp()
+        self.messenger.react.return_value = "$pending"
+        self.chat = self.make_chat(pending_after=0.05)
+
+    def reactions(self):
+        return [c.args[2] for c in self.messenger.react.await_args_list]
+
+    async def test_a_quick_post_gets_only_the_check(self):
+        self.assertTrue(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        self.assertEqual(self.reactions(), ["✅"])
+        self.messenger.unreact.assert_not_awaited()
+
+    async def test_a_slow_post_gets_the_hourglass_first(self):
+        async def slow(payload, delivery):
+            await asyncio.sleep(0.2)
+
+        self.client.post.side_effect = slow
+        self.assertTrue(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        self.assertEqual(self.reactions(), ["⏳", "✅"])
+        self.messenger.unreact.assert_awaited_once_with(COS_ROOM, "$pending")
+
+    async def test_a_quick_refusal_gets_only_the_cross(self):
+        self.client.post.side_effect = PluginError("refused", reason="stale")
+        with self.assertLogs("owner_questions", "WARNING"):
+            self.assertFalse(await self.chat.relay(ChatRequest("cos", "Status?"), COS_ROOM, "$m1"))
+        self.assertEqual(self.reactions(), ["❌"])
+
+
+class ExplainTest(unittest.TestCase):
+    CARD = {"options": [{"index": 1, "label": "small"}, {"index": 2, "label": "large"}], "other": False}
+
+    def test_causes(self):
+        multi = dict(self.CARD, multi=True)
+        words = dict(self.CARD, other=True)
+        cases = [
+            (self.CARD, "Thursday", '"Thursday" is not an option. This question takes only a number.'),
+            (multi, "both", '"both" is not an option. This question takes only numbers, for example `1, 3`.'),
+            (self.CARD, "7", "7 is not an option. The options are 1 to 2."),
+            (multi, "1, 5, 9", "5 and 9 are not options. The options are 1 to 2."),
+            (self.CARD, "1, 2", "This question takes one number only."),
+            (self.CARD, "  ", "Your answer has no text."),
+            ({"options": [], "other": False}, "yes", "This question takes no answer in your own words."),
+            (words, "1, 2", "This question takes one number only."),
+            (words, "something odd", chat.BAD_ANSWER),
+            ({}, "x", chat.BAD_ANSWER),  # an unknown card
+        ]
+        for card, text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(chat.explain_bad_answer(card, text), expected)
+
+    def test_a_long_answer_is_cut_and_kept_on_one_line(self):
+        text = chat.explain_bad_answer(self.CARD, "a \"very\"\nlong answer " * 5)
+        quoted = text.split(" is not an option")[0]
+        self.assertLessEqual(len(quoted), chat.MAX_QUOTE + 2)
+        self.assertNotIn("\n", quoted)
+        self.assertTrue(quoted.endswith('…"'))
+
+    def test_answer_label(self):
+        self.assertEqual(chat.answer_label(self.CARD, " 2 "), "large")
+        self.assertEqual(chat.answer_label(self.CARD, "1, 2"), "small, large")
+        self.assertEqual(chat.answer_label(self.CARD, "9"), "9")
+        self.assertEqual(chat.answer_label(self.CARD, "after the  review"), "after the review")
+
+    def test_already_answered(self):
+        self.assertEqual(chat.already_answered({"answer": "small"}),
+                         "Already answered: small. I did not send it again.")
+        self.assertEqual(chat.already_answered({"resolved": "2. No"}),
+                         "Already answered: 2. No. I did not send it again.")
+        self.assertEqual(chat.already_answered({"answered": "$tap"}), chat.ALREADY_ANSWERED)
 
 
 class TakeTest(ChatCase):
@@ -681,21 +783,77 @@ class DecisionQueueTest(ChatCase):
         self.assertEqual(self.posted()[0]["decisionId"], "oq:issue-oq")
         self.assertEqual(self.posted()[0]["text"], "Wait for the bench data")
 
-    async def test_a_bad_answer_gets_the_hint_and_the_queue_waits(self):
+    def reactions(self, event_id):
+        return [c.args[2] for c in self.messenger.react.await_args_list if c.args[1] == event_id]
+
+    async def test_a_bad_answer_gets_x_the_cause_and_the_question_again(self):
         await self.send_card(DECISION, event_id="$decision")
         self.client.post.side_effect = PluginError("refused", reason="bad_answer")
         with self.assertLogs("owner_questions", "WARNING"):
             await self.say("7")
-        self.messenger.send_text.assert_awaited_once_with(COS_ROOM, chat.BAD_ANSWER, thread_id=None,
-                                                          reply_to="$m1")
+        self.assertEqual(self.reactions("$m1"), ["⏳", "❌"])  # never ✅
+        card = self.chat.store.card("$decision")
+        self.messenger.send_text.assert_awaited_once_with(
+            COS_ROOM, "7 is not an option. The options are 1 to 2.\n\n" + chat.decision_text("cos", card),
+            thread_id=None, reply_to="$m1")
         self.assertTrue(ChatStore(self.store_path).queue("cos")["active"])
+        self.assertIsNone(self.chat.store.card("$decision")["answered"])
 
-    async def test_numbers_only_hint_when_own_words_are_not_allowed(self):
-        await self.send_card(dict(DECISION, decision=dict(DECISION["decision"], other=False)), event_id="$d")
+    async def test_free_text_on_a_numbers_only_decision_names_the_cause(self):
+        # DIL-1182: "Thursday" on a question with Mon / Tue / Wed and no own words.
+        days = dict(DECISION, options=[{"index": 1, "label": "Mon"}, {"index": 2, "label": "Tue"},
+                                       {"index": 3, "label": "Wed"}],
+                    decision=dict(DECISION["decision"], other=False))
+        await self.send_card(days, event_id="$d")
         self.client.post.side_effect = PluginError("refused", reason="bad_answer")
         with self.assertLogs("owner_questions", "WARNING"):
-            await self.say("maybe")
-        self.assertEqual(self.messenger.send_text.await_args.args[1], chat.BAD_ANSWER_NUMBER)
+            await self.say("Thursday")
+        text = self.messenger.send_text.await_args.args[1]
+        self.assertTrue(text.startswith('"Thursday" is not an option. This question takes only a number.\n\n'))
+        self.assertIn("**Decision 2 of 5 from cos**", text)
+        self.assertIn(f"{fmt.KEYCAPS[2]} Wed", text)
+        self.assertEqual(self.reactions("$m1"), ["⏳", "❌"])
+        # The corrected answer then goes as a new event and gets ✅.
+        self.client.post.side_effect = None
+        self.messenger.reset_mock()
+        await self.say("2", event_id="$m2")
+        self.assertEqual(self.posted()[0]["text"], "2")
+        self.assertEqual(self.reactions("$m2"), ["⏳", "✅"])
+
+    async def test_an_accepted_text_answer_is_kept_and_a_later_tap_is_told(self):
+        await self.send_card(DECISION, event_id="$decision")
+        await self.say("1")
+        self.assertEqual(self.chat.store.card("$decision")["answer"], "Start")
+        self.messenger.reset_mock()
+        self.assertFalse(await self.chat.handle_reaction(COS_ROOM, OWNER, "$decision", fmt.KEYCAPS[1], "$tap"))
+        self.client.post.assert_awaited_once()
+        self.messenger.send_text.assert_awaited_once_with(
+            COS_ROOM, "Already answered: Start. I did not send it again.", thread_id=None, reply_to="$decision")
+
+    async def test_the_plugin_already_answered_refusal_is_told(self):
+        await self.send_card(DECISION, event_id="$decision")
+        self.client.post.side_effect = PluginError("refused", reason="already_answered")
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("1")
+        self.assertEqual(self.messenger.send_text.await_args.args[1], chat.PLUGIN_ALREADY_ANSWERED)
+        self.assertEqual(self.reactions("$m1"), ["⏳", "❌"])
+
+    async def test_a_notice_waits_out_a_matrix_429_and_is_not_lost(self):
+        # DIL-1182: the notice of a refusal got 429 and was dropped.
+        sleeps = []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+
+        self.chat.outbox = Outbox(self.messenger, spacing=0, sleep=sleep)
+        await self.send_card(DECISION, event_id="$decision")
+        self.client.post.side_effect = PluginError("refused", reason="bad_answer")
+        self.messenger.send_text.side_effect = [outbox.RateLimited(retry_after=1.5),
+                                                outbox.RateLimited(retry_after=3.0), "$notice"]
+        with self.assertLogs("owner_questions", "WARNING"):
+            await self.say("Thursday")
+        self.assertEqual(self.messenger.send_text.await_count, 3)
+        self.assertEqual(sleeps, [1.5, 3.0])
 
     async def test_an_old_decision_gets_the_not_current_hint(self):
         await self.send_card(DECISION, event_id="$decision")
@@ -867,7 +1025,8 @@ class QueueTest(ChatCase):
         inbox = QueueInbox(self.queue, self.chat.deliver)
         with self.assertLogs("owner_questions", "WARNING"):
             self.assertEqual(await inbox.drain(), 0)
-        self.messenger.send_text.assert_awaited_once()
+        self.assertEqual(self.messenger.send_text.await_count, outbox.SEND_TRIES)  # the first file only
+        self.assertEqual({c.args[1] for c in self.messenger.send_text.await_args_list}, {"**cos:** first"})
         self.assertEqual(len(list(self.queue.iterdir())), 2)
 
     async def test_bad_files_are_set_aside(self):
