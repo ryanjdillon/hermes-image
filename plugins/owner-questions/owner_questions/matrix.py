@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import chat as owner_chat
+from . import outbox as owner_outbox
 from .inotify import DirectoryWatcher
 from .linear import LinearClient
 from .service import OwnerQuestions
@@ -48,13 +49,79 @@ class AdapterMessenger:
         await self.adapter.redact_message(room_id, reaction_event_id)
 
 
+class ChatAdapterMessenger(AdapterMessenger):
+    """The messenger of the owner chat. It raises on a failure, so the outbox
+    can try the write again: ``RateLimited`` for a Matrix 429, with the
+    homeserver's ``retry_after_ms`` when it is known.
+
+    The adapter's ``_send_reaction`` and ``redact_message`` log a failure and
+    return None or False, so a 429 is lost. Thus a reaction and a redaction
+    use the mautrix client of the adapter directly, as those two methods do.
+    A send uses the adapter, for the format and the E2EE retry; it gives
+    only the error text, so ``retry_after`` is the last value that the
+    capture saw.
+    """
+
+    async def send_text(self, room_id, text, *, thread_id=None, reply_to=None):
+        metadata = {"thread_id": thread_id} if thread_id else None
+        result = await self.adapter.send(room_id, text, reply_to=reply_to, metadata=metadata)
+        if getattr(result, "success", False) and getattr(result, "message_id", None):
+            return result.message_id
+        error = str(getattr(result, "error", None) or "the send failed")
+        if owner_outbox.is_rate_limit(error):
+            raise owner_outbox.as_rate_limited(error)
+        raise owner_outbox.MatrixWriteFailed(error)
+
+    def _client(self) -> Any:
+        client = getattr(self.adapter, "_client", None)
+        if client is None:
+            raise owner_outbox.MatrixWriteFailed("Matrix is not connected")
+        return client
+
+    async def react(self, room_id, event_id, key):
+        from mautrix.types import EventType, RoomID
+        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": key}}
+        try:
+            return str(await self._client().send_message_event(RoomID(room_id), EventType.REACTION, content))
+        except owner_outbox.MatrixWriteFailed:
+            raise
+        except Exception as exc:
+            if owner_outbox.is_rate_limit(exc):
+                raise owner_outbox.as_rate_limited(exc) from exc
+            raise
+
+    async def unreact(self, room_id, reaction_event_id):
+        from mautrix.types import EventID, RoomID
+        try:
+            await self._client().redact(RoomID(room_id), EventID(reaction_event_id))
+        except owner_outbox.MatrixWriteFailed:
+            raise
+        except Exception as exc:
+            if owner_outbox.is_rate_limit(exc):
+                raise owner_outbox.as_rate_limited(exc) from exc
+            raise
+
+
+def install_retry_after_capture() -> bool:
+    """Wrap mautrix's ``make_request_error``, so a 429 error keeps the
+    homeserver's ``retry_after_ms``. True when it is in place. A failure only
+    logs: the outbox then waits with its own backoff."""
+    try:
+        import mautrix.api as mautrix_api
+        mautrix_api.make_request_error = owner_outbox.capture_retry_after(mautrix_api.make_request_error)
+        return True
+    except Exception as exc:
+        logger.warning("owner-chat: cannot read Matrix retry_after_ms; using backoff: %s", exc)
+        return False
+
+
 _service: Optional[OwnerQuestions] = None
 _messenger: Optional[AdapterMessenger] = None
 _watcher: Optional[asyncio.Task] = None
 _state_dir: Optional[Path] = None
 
 _chat: Optional[owner_chat.OwnerChat] = None
-_chat_messenger: Optional[AdapterMessenger] = None
+_chat_messenger: Optional[ChatAdapterMessenger] = None
 _chat_inbox: Optional[owner_chat.QueueInbox] = None
 _chat_watcher: Optional[DirectoryWatcher] = None
 
@@ -247,7 +314,8 @@ def wire_chat(client: Any, adapter: Any, env: Any, state_dir: Path, reaction_typ
         if not config.queue_dir.is_dir():
             logger.error("owner-chat: not started; no queue directory %s", config.queue_dir)
             return
-        messenger = AdapterMessenger(adapter)
+        install_retry_after_capture()
+        messenger = ChatAdapterMessenger(adapter)
         _chat = owner_chat.OwnerChat(
             config=config, owner_matrix_user=owner, messenger=messenger,
             client=owner_chat.PluginClient(config.plugin_url, config.secret_file, owner_chat.HttpTransport()),

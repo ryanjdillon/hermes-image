@@ -34,8 +34,11 @@ reply, not the plugin:
   transient failure. It is tried again, signed again with a new timestamp.
 - A different 4xx is a refusal. It is not tried again.
 
-The owner gets ⚠️ and a short notice for each failure. A refusal notice gives
-the reason.
+The owner's message gets ✅ only after the plugin took it. A refusal gets ❌
+and a notice that names the cause; a refused answer to a decision also asks
+the same question again. Other failures get ⚠️ and a notice (DIL-1182). All
+Matrix writes go through one ``Outbox``: one at a time, spaced, and tried
+again after a Matrix 429, so a notice is not lost.
 
 No model is in the path. The module has no Matrix or Hermes imports: the
 wiring in ``matrix.py`` gives it a messenger.
@@ -60,6 +63,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol
 
 from . import fmt
+from .outbox import Outbox
 from .service import Messenger
 from .store import write_atomic
 
@@ -365,10 +369,14 @@ class ChatStore:
         self._prune()
         await self._save()
 
-    async def mark_answered(self, event_id: str, matrix_event_id: str) -> None:
+    async def mark_answered(self, event_id: str, matrix_event_id: str, answer: Optional[str] = None) -> None:
+        """Keep the Matrix event of the answer, and the answer as the owner
+        reads it, for the "Already answered" notice."""
         card = self.card(event_id)
         if card is not None:
             card["answered"] = matrix_event_id
+            if answer:
+                card["answer"] = answer
             await self._save()
 
     async def mark_resolved(self, event_id: str, answer: str) -> None:
@@ -447,16 +455,36 @@ class ChatStore:
 
 # The service ---------------------------------------------------------------
 
-PENDING, DONE, FAILED, CARD_DONE = "⏳", "✅", "⚠️", "✅"
+PENDING, DONE, FAILED, REFUSED, CARD_DONE = "⏳", "✅", "⚠️", "❌", "✅"
+# ⏳ goes on the owner's message only when the plugin takes longer than this:
+# a quick answer then costs one Matrix write (✅), not three.
+PENDING_AFTER_SECONDS = 2.0
 MESSAGE_FAILED = "Paperclip did not get your message. Send it again later."
 ANSWER_FAILED = "Paperclip did not get your answer. Try again later."
 MESSAGE_REFUSED = "Paperclip refused your message ({reason})."
 ANSWER_REFUSED = "Paperclip refused your answer ({reason})."
 ALREADY_ANSWERED = "This card has an answer already. I did not send it again."
+ALREADY_ANSWERED_WITH = "Already answered: {answer}. I did not send it again."
+PLUGIN_ALREADY_ANSWERED = "This question has an answer already. Your answer did not count."
 BAD_ANSWER = "Reply with an option number or your own words."
 BAD_ANSWER_NUMBER = "Reply with an option number."
 NOT_CURRENT = "That decision is not open now. Send `decide` to see the current one."
 NO_QUEUE = "This room has no decision queue."
+MAX_QUOTE = 40
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Why a message did not go to the plugin, as the owner reads it.
+
+    ``refused`` is True when the message was refused (by the plugin or by
+    Hermes) and a retry of the same text cannot help: the owner gets ❌.
+    False is a failure that can go away: the owner gets ⚠️.
+    """
+
+    text: str
+    refused: bool = True
+    reason: Optional[str] = None  # the plugin's refusal reason, when there is one
 
 
 class ChatMessenger(Messenger, Protocol):
@@ -559,10 +587,13 @@ class OwnerChat:
     def __init__(
         self, *, config: ChatConfig, owner_matrix_user: str, messenger: ChatMessenger,
         client: PluginClient, store: ChatStore, clock: Callable[[], float] = time.time,
+        outbox: Optional[Outbox] = None, pending_after: float = PENDING_AFTER_SECONDS,
     ):
         self.config = config
         self.owner = owner_matrix_user
         self.messenger = messenger
+        self.outbox = outbox if outbox is not None else Outbox(messenger)
+        self.pending_after = pending_after
         self.client = client
         self.store = store
         self.clock = clock
@@ -683,23 +714,40 @@ class OwnerChat:
         return ChatRequest(lead, text)
 
     async def relay(self, request: ChatRequest, room_id: str, event_id: str) -> bool:
-        """POST the owner's text, with ⏳ on the message while it runs, then ✅,
-        or ⚠️ and a notice in the room. Return True when sent. Never raises."""
-        pending = await self._react(room_id, event_id, PENDING)
-        try:
-            problem = await self._relay(request, room_id, event_id)
-        except Exception as exc:
-            logger.warning("owner-chat: relay of %s failed: %s", event_id, exc)
-            problem = MESSAGE_FAILED
+        """POST the owner's text. Return True when sent. Never raises.
+
+        ✅ goes on the message only after the plugin took it. A refusal gets ❌
+        and a notice that names the cause; other failures get ⚠️ and a notice.
+        ⏳ goes on the message while the POST runs, but only when the POST
+        takes longer than ``pending_after``: one answer then does not cause a
+        burst of Matrix writes.
+        """
+        if self.pending_after <= 0:
+            pending = await self._react(room_id, event_id, PENDING)
+            problem = await self._relay_safely(request, room_id, event_id)
+        else:
+            task = asyncio.ensure_future(self._relay_safely(request, room_id, event_id))
+            done, _ = await asyncio.wait({task}, timeout=self.pending_after)
+            pending = None if done else await self._react(room_id, event_id, PENDING)
+            problem = await task
         if pending:
             await self._unreact(room_id, pending)
-        await self._react(room_id, event_id, FAILED if problem else DONE)
-        if problem:
-            await self._notice(room_id, event_id, problem)
-        return problem is None
+        if problem is None:
+            await self._react(room_id, event_id, DONE)
+            return True
+        await self._react(room_id, event_id, REFUSED if problem.refused else FAILED)
+        await self._notice(room_id, event_id, problem.text)
+        return False
 
-    async def _relay(self, request: ChatRequest, room_id: str, event_id: str) -> Optional[str]:
-        """Return None when sent, else the notice for the owner."""
+    async def _relay_safely(self, request: ChatRequest, room_id: str, event_id: str) -> Optional[Problem]:
+        try:
+            return await self._relay(request, room_id, event_id)
+        except Exception as exc:
+            logger.warning("owner-chat: relay of %s failed: %s", event_id, exc)
+            return Problem(MESSAGE_FAILED, refused=False)
+
+    async def _relay(self, request: ChatRequest, room_id: str, event_id: str) -> Optional[Problem]:
+        """Return None when sent, else the problem for the owner."""
         if request.command is not None:
             payload = {"type": request.command, "lead": request.lead, "matrixEventId": event_id}
             problem = await self._post(payload, event_id, MESSAGE_FAILED, MESSAGE_REFUSED,
@@ -716,19 +764,34 @@ class OwnerChat:
         card = self.store.card(request.card_event) or {}
         choice, text = self._reply_answer(card, request.text)
         if choice is None and text is None:
-            return f"Options are 1 to {len(card.get('options') or [])}."
+            return Problem(f"Options are 1 to {len(card.get('options') or [])}.")
         return await self._answer(request.card_event, card, choice, text, event_id)
 
-    async def _answer_decision(self, request: ChatRequest, event_id: str) -> Optional[str]:
-        """The owner's text answers the current decision. The plugin parses it."""
+    async def _answer_decision(self, request: ChatRequest, event_id: str) -> Optional[Problem]:
+        """The owner's text answers the current decision. The plugin parses it.
+
+        A refused answer (``bad_answer``) gets a notice that names the cause
+        and asks the same question again. An accepted answer is kept on the
+        decision card, so a later tap on that card gets "Already answered".
+        """
         found = self.store.card_for_decision(request.decision_id)
-        card = found[1] if found else {}
+        card_event, card = found if found else (None, {})
         payload = {"type": "answer", "decisionId": request.decision_id, "issueId": card.get("issueId"),
                    "interactionId": card.get("interactionId"), "choice": None, "text": request.text,
                    "matrixEventId": event_id}
-        bad = BAD_ANSWER if card.get("other", True) else BAD_ANSWER_NUMBER
-        return await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED,
-                                reasons={"bad_answer": bad, "not_current": NOT_CURRENT})
+        problem = await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED,
+                                   reasons={"not_current": NOT_CURRENT,
+                                            "already_answered": PLUGIN_ALREADY_ANSWERED})
+        if problem is None:
+            if card_event is not None:
+                await self.store.mark_answered(card_event, event_id, answer_label(card, request.text))
+            return None
+        if problem.reason == "bad_answer":
+            text = explain_bad_answer(card, request.text)
+            if card:
+                text += "\n\n" + decision_text(str(card.get("lead") or request.lead), card)
+            return Problem(text, reason="bad_answer")
+        return problem
 
     @staticmethod
     def _reply_answer(card: Mapping[str, Any], text: str) -> tuple[Optional[dict], Optional[str]]:
@@ -756,6 +819,7 @@ class OwnerChat:
     async def handle_reaction(self, room_id: str, sender: str, reacts_to: str, key: str, event_id: str) -> bool:
         """A keycap tap on a card. Return True when the answer went to the plugin.
 
+        A tap on a card that has an answer gets "Already answered: <answer>".
         mautrix runs the handler as a task, so the POST does not hold the sync.
         """
         if sender != self.owner or not event_id:
@@ -763,48 +827,48 @@ class OwnerChat:
         card = self.store.card(reacts_to)
         if not card or card.get("room_id") != room_id or card.get("multi"):
             return False
-        if card.get("answered") or card.get("resolved"):
-            return False
         number = fmt.keycap_number(key, min(len(card.get("options") or []), len(fmt.KEYCAPS)))
         if number is None:
+            return False
+        if card.get("answered") or card.get("resolved"):
+            await self._notice(room_id, reacts_to, already_answered(card))
             return False
         problem = await self._answer(reacts_to, card, _choice(card, number), None, event_id)
         if problem is None:
             await self._react(room_id, reacts_to, CARD_DONE)
             return True
-        if problem != ALREADY_ANSWERED:  # a second tap stays quiet
-            await self._notice(room_id, reacts_to, problem)
+        await self._notice(room_id, reacts_to, problem.text)
         return False
 
     async def _answer(
         self, card_event: str, card: Mapping[str, Any], choice: Optional[dict], text: Optional[str],
         event_id: str,
-    ) -> Optional[str]:
+    ) -> Optional[Problem]:
         """POST one answer to a card. One lock for each card, so taps on two
         cards do not wait for each other. Return None when sent."""
         lock = self._card_locks.setdefault(card_event, asyncio.Lock())
         async with lock:
             current = self.store.card(card_event) or {}
             if current.get("answered") or current.get("resolved"):
-                return ALREADY_ANSWERED
+                return Problem(already_answered(current))
             payload = {"type": "answer", "issueId": card.get("issueId"),
                        "interactionId": card.get("interactionId"), "choice": choice, "text": text,
                        "matrixEventId": event_id}
-            reasons = None
+            reasons: dict[str, str] = {"already_answered": PLUGIN_ALREADY_ANSWERED}
             if card.get("decisionId"):
                 # A tap on a decision card answers that decision (contract v1.3).
                 payload = {"type": "answer", "decisionId": card["decisionId"], **{
                     k: v for k, v in payload.items() if k != "type"}}
-                reasons = {"bad_answer": BAD_ANSWER_NUMBER, "not_current": NOT_CURRENT}
+                reasons.update(bad_answer=BAD_ANSWER_NUMBER, not_current=NOT_CURRENT)
             problem = await self._post(payload, event_id, ANSWER_FAILED, ANSWER_REFUSED, reasons=reasons)
             if problem is not None:
                 return problem
-            await self.store.mark_answered(card_event, event_id)
+            await self.store.mark_answered(card_event, event_id, choice["label"] if choice else text)
             return None
 
     async def _post(self, payload: dict, event_id: str, failed: str, refused: str, *,
-                    reasons: Optional[Mapping[str, str]] = None) -> Optional[str]:
-        """Return None when sent. Else the notice for the owner: the line in
+                    reasons: Optional[Mapping[str, str]] = None) -> Optional[Problem]:
+        """Return None when sent. Else the problem for the owner: the line in
         ``reasons`` for a known refusal reason, ``refused`` with the reason for
         another refusal, ``failed`` for other failures."""
         if self.store.was_sent(event_id) or event_id in self._in_flight:
@@ -816,9 +880,11 @@ class OwnerChat:
             logger.warning("owner-chat: %s %s to %s failed: %s", payload["type"], event_id,
                            payload.get("lead") or payload.get("issueId"), exc)
             reason = exc.reason if isinstance(exc, PluginError) else None
-            if reason and reasons and reason in reasons:
-                return reasons[reason]
-            return refused.format(reason=reason) if reason else failed
+            if reason is None:
+                return Problem(failed, refused=False)
+            if reasons and reason in reasons:
+                return Problem(reasons[reason], reason=reason)
+            return Problem(refused.format(reason=reason), reason=reason)
         finally:
             self._in_flight.discard(event_id)
         await self.store.record_sent(event_id)
@@ -928,28 +994,30 @@ class OwnerChat:
     # Matrix -----------------------------------------------------------------
 
     async def _send(self, room_id: str, text: str, *, reply_to: Optional[str] = None) -> Optional[str]:
-        """Send in the room, never in a thread. Return the event id, or None."""
+        """Send in the room, never in a thread, through the outbox. Return the
+        event id, or None when the outbox could not send it."""
         try:
-            return await self.messenger.send_text(room_id, text, thread_id=None, reply_to=reply_to)
+            return await self.outbox.send_text(room_id, text, thread_id=None, reply_to=reply_to)
         except Exception as exc:
             logger.warning("owner-chat: Matrix send to %s failed: %s", room_id, exc)
             return None
 
     async def _notice(self, room_id: str, reply_to: str, text: str) -> None:
-        """A short notice for the owner: a reply in the room, not a thread."""
+        """A short notice for the owner: a reply in the room, not a thread.
+        The outbox tries it again after a Matrix 429 until it is sent."""
         if not await self._send(room_id, text, reply_to=reply_to):
-            logger.warning("owner-chat: could not tell the owner in %s", room_id)
+            logger.error("owner-chat: could not tell the owner in %s: %s", room_id, text)
 
     async def _react(self, room_id: str, event_id: str, key: str) -> Optional[str]:
         try:
-            return await self.messenger.react(room_id, event_id, key)
+            return await self.outbox.react(room_id, event_id, key)
         except Exception as exc:  # a failed reaction never stops a message
             logger.warning("owner-chat: reaction %s on %s failed: %s", key, event_id, exc)
             return None
 
     async def _unreact(self, room_id: str, reaction_event_id: str) -> None:
         try:
-            await self.messenger.unreact(room_id, reaction_event_id)
+            await self.outbox.unreact(room_id, reaction_event_id)
         except Exception as exc:
             logger.warning("owner-chat: removing reaction %s failed: %s", reaction_event_id, exc)
 
@@ -964,6 +1032,84 @@ def _decision(raw: Any) -> Optional[dict[str, Any]]:
         raise InvalidMessage("card with a bad decision marker")
     return {"id": raw["id"], "position": raw["position"], "total": raw["total"],
             "context": raw.get("context"), "other": raw.get("other") is True}
+
+
+# Answers --------------------------------------------------------------------
+
+# The option numbers of an answer, as the plugin reads them: ``1`` or ``1, 3``.
+_OPTION_NUMBERS = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
+
+
+def _quote(text: str) -> str:
+    """The owner's text in quotes, on one line, at most 40 characters."""
+    flat = " ".join(str(text).split()).replace('"', "'")
+    if len(flat) > MAX_QUOTE:
+        flat = flat[: MAX_QUOTE - 1].rstrip() + "…"
+    return f'"{flat}"'
+
+
+def _numbers(values: list[int]) -> str:
+    if len(values) == 1:
+        return str(values[0])
+    return ", ".join(str(v) for v in values[:-1]) + f" and {values[-1]}"
+
+
+def _option_range(indexes: list[int]) -> str:
+    ordered = sorted(indexes)
+    if ordered == list(range(ordered[0], ordered[0] + len(ordered))):
+        return f"{ordered[0]} to {ordered[-1]}" if len(ordered) > 1 else str(ordered[0])
+    return _numbers(ordered)
+
+
+def answer_label(card: Mapping[str, Any], text: str) -> str:
+    """The answer as the owner reads it: the option labels for numbers, else the text."""
+    words = " ".join(str(text or "").split())
+    options = {o["index"]: o["label"] for o in card.get("options") or []}
+    if options and _OPTION_NUMBERS.match(words):
+        numbers = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", words)))
+        if all(n in options for n in numbers):
+            return ", ".join(options[n] for n in numbers)
+    return words
+
+
+def already_answered(card: Mapping[str, Any]) -> str:
+    """The notice for a second answer to a card: "Already answered: small"."""
+    answer = card.get("answer") or card.get("resolved")
+    if isinstance(answer, str) and answer.strip():
+        return ALREADY_ANSWERED_WITH.format(answer=" ".join(answer.split()))
+    return ALREADY_ANSWERED
+
+
+def explain_bad_answer(card: Mapping[str, Any], text: str) -> str:
+    """Why the plugin refused an answer to a decision (``bad_answer``).
+
+    The plugin does not say why. Hermes uses the same rules as the plugin:
+    numbers are options when the decision has options, and more than one
+    only for a multi question; other text is the owner's own words, when the
+    decision allows them.
+    """
+    if not card:  # Hermes does not know the decision card: no cause to name
+        return BAD_ANSWER
+    options = card.get("options") or []
+    indexes = [o["index"] for o in options]
+    multi, other = bool(card.get("multi")), bool(card.get("other"))
+    words = str(text or "").strip()
+    if not words:
+        return "Your answer has no text."
+    if options and _OPTION_NUMBERS.match(words):
+        numbers = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", words)))
+        if len(numbers) > 1 and not multi:
+            return "This question takes one number only."
+        missing = [n for n in numbers if n not in indexes]
+        if missing:
+            verb = "is not an option" if len(missing) == 1 else "are not options"
+            return f"{_numbers(missing)} {verb}. The options are {_option_range(indexes)}."
+    elif options and not other:
+        only = "only numbers, for example `1, 3`" if multi else "only a number"
+        return f"{_quote(words)} is not an option. This question takes {only}."
+    elif not options and not other:
+        return "This question takes no answer in your own words."
+    return BAD_ANSWER if other else BAD_ANSWER_NUMBER
 
 
 # The queue ------------------------------------------------------------------
